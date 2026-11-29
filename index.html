@@ -462,6 +462,8 @@ const Engine = (() => {
    opts.season: {id: avg game minutes so far} used to break ties for developing players
   */
   function allocate(segs, players, s, opts = {}){
+    // opts.promote: near-core players standing in for a missing core player. They plan exactly like core.
+    if (opts.promote && opts.promote.length) players = players.map(p => opts.promote.includes(p.id) ? {...p, tier:'core'} : p);
     const lockedUntil = opts.lockedUntil || 0;
     const season = opts.season || {};
     const isLocked = (g, i) => i < lockedUntil || g.locked;
@@ -796,7 +798,7 @@ function buildPlan(){
   const segs = Engine.makeSegments(s);
   const present = S.roster.filter(p => isHere(p.id)).map(p => p.id);
   const players = ranked().filter(p => present.includes(p.id));
-  Engine.allocate(segs, players, s, {season:seasonAvg()});
+  Engine.allocate(segs, players, s, {season:seasonAvg(), promote:promoted(present, s.coreMode)});
   S.plan = {s, segs, present, out:[], cur:null, opp:S.plan ? S.plan.opp : '', key:planKey(), savedId:null, score:{us:'', them:''}};
 }
 function replan(){
@@ -805,9 +807,21 @@ function replan(){
   const lockedUntil = P.cur == null ? 0 : Math.min(P.cur + 1, P.segs.length);
   P.segs.forEach((g, i) => { if (i >= lockedUntil && g.locked && g.lineup.some(id => P.out.includes(id))) g.locked = false; });
   const players = ranked().filter(p => P.present.includes(p.id) && !P.out.includes(p.id));
-  Engine.allocate(P.segs, players, P.s, {lockedUntil, season:seasonAvg()});
+  Engine.allocate(P.segs, players, P.s, {lockedUntil, season:seasonAvg(), promote:promoted(players.map(p => p.id), P.s.coreMode)});
 }
-const tierId = id => { const p = byId(id); return p ? tierOf(p) : ''; };
+// Near core is basically core: for each core player who is missing (not here, or out of this game), the best-ranked
+// near-core player who is available steps into the core role and gets core minutes. Not in Growth games, where
+// near core already plays more than core.
+function promoted(availIds, mode){
+  if (mode === 'growth') return [];
+  const avail = ranked().filter(p => availIds.includes(p.id));
+  const missing = S.roster.filter(p => tierOf(p) === 'core').length - avail.filter(p => tierOf(p) === 'core').length;
+  return missing > 0 ? avail.filter(p => tierOf(p) === 'near').slice(0, missing).map(p => p.id) : [];
+}
+const planAvail = () => S.plan.present.filter(id => !S.plan.out.includes(id));
+const planPromoted = () => S.plan ? promoted(planAvail(), S.plan.s.coreMode) : [];
+// Level as the rotation uses it right now (a near-core player standing in for a core player counts as core).
+const tierId = id => { const p = byId(id); if (!p) return ''; return planPromoted().includes(id) ? 'core' : tierOf(p); };
 // Every core player is here (and playing 1 developing player): then flex players never share the floor with a developing player.
 function flexApart(){
   const P = S.plan;
@@ -851,7 +865,7 @@ function bestReplacement(cur, outId){
   const P = S.plan, g = P.segs[cur];
   const players = ranked().filter(p => P.present.includes(p.id) && !P.out.includes(p.id));
   const copy = JSON.parse(JSON.stringify(P.segs));
-  Engine.allocate(copy, players, P.s, {lockedUntil:cur, season:seasonAvg()});
+  Engine.allocate(copy, players, P.s, {lockedUntil:cur, season:seasonAvg(), promote:promoted(players.map(p => p.id), P.s.coreMode)});
   const good = id => { const p = byId(id); return !!p && tierOf(p) !== 'dev'; };
   const want = good(outId);
   const bench = players.map(p => p.id).filter(id => !g.lineup.includes(id));
@@ -859,8 +873,8 @@ function bestReplacement(cur, outId){
   const m = Engine.minutes(P.segs);
   const fewest = ids => ids.slice().sort((a, b) => ((m[a] || {g:0}).g - (m[b] || {g:0}).g) || rankOf(a) - rankOf(b));
   // Losing a core player would leave fewer than 3 core on the floor: bring in a core player if one is on the bench.
-  const isCoreId = id => { const p = byId(id); return !!p && tierOf(p) === 'core'; };
-  if (P.s.coreMode !== 'growth' && g.lineup.filter(id => id !== outId && isCoreId(id)).length < Math.min(3, players.filter(p => tierOf(p) === 'core').length)){
+  const isCoreId = id => tierId(id) === 'core';
+  if (P.s.coreMode !== 'growth' && g.lineup.filter(id => id !== outId && isCoreId(id)).length < Math.min(3, players.filter(p => isCoreId(p.id)).length)){
     const c = ideal.find(isCoreId) || fewest(bench.filter(isCoreId))[0];
     if (c) return c;
   }
@@ -928,11 +942,11 @@ function suggestion(sit){
     P.segs.slice(0, P.cur + 1).forEach(x => { if (x.kind === 'game') x.lineup.forEach(id => played[id] = (played[id] || 0) + x.len); });
     const season = seasonAvg();
     five = nx.lineup.slice();
-    const coreOn = five.filter(id => { const p = byId(id); return p && tierOf(p) === 'core'; }).sort((a, b) => (played[b] || 0) - (played[a] || 0) || rankOf(a) - rankOf(b));
+    const coreOn = five.filter(id => tierId(id) === 'core').sort((a, b) => (played[b] || 0) - (played[a] || 0) || rankOf(a) - rankOf(b));
     const freshDev = devs.filter(p => !five.includes(p.id) && !g.lineup.includes(p.id)).concat(devs.filter(p => !five.includes(p.id) && g.lineup.includes(p.id)))
       .sort((a, b) => (g.lineup.includes(a.id) - g.lineup.includes(b.id)) || ((played[a.id] || 0) - (played[b.id] || 0)) || ((season[a.id] || 0) - (season[b.id] || 0)) || b.rank - a.rank);
     // Even in a blowout 3 core stay on (all of them if fewer are here): the other two spots go to developing players.
-    const keep = Math.min(3, avail.filter(p => tierOf(p) === 'core').length);
+    const keep = Math.min(3, avail.filter(p => tierId(p.id) === 'core').length);
     // Flex players come off first, so none is left beside a developing player.
     let devCount = five.filter(id => { const p = byId(id); return p && !isGood(p); }).length, k = 0;
     const midOn = five.filter(id => tierId(id) === 'near' || tierId(id) === 'flex').sort((a, b) => LVL[tierId(b)] - LVL[tierId(a)] || rankOf(a) - rankOf(b));
@@ -967,7 +981,7 @@ function projection(){
   const s = {...S.settings};
   const segs = Engine.makeSegments(s);
   const players = ranked().filter(p => isHere(p.id));
-  Engine.allocate(segs, players, s, {season:seasonAvg()});
+  Engine.allocate(segs, players, s, {season:seasonAvg(), promote:promoted(players.map(p => p.id), s.coreMode)});
   const m = Engine.minutes(segs);
   const mm = p => m[p.id] || {g:0, f:0};
   const range = arr => arr.length ? [Math.min(...arr), Math.max(...arr)] : null;
