@@ -212,6 +212,16 @@ h3{margin:0}
 .chip.core{background:var(--core-soft);color:var(--core-ink)}
 .chip.dev{background:var(--dev-soft);color:var(--dev-ink)}
 .chip small{font-weight:500;opacity:.8}
+.chip{background:var(--accent-soft);color:var(--ink)}
+.live .chip{background:rgb(255 255 255 / .14);color:var(--head-ink);border-color:rgb(255 255 255 / .22)}
+.rgrid .cell.on i{background:var(--accent)}
+.tag.situ-tag{background:var(--accent-soft);color:var(--accent)}
+.rrow.plain{grid-template-columns:52px minmax(0,1fr) auto;grid-template-areas:"num name del"}
+.rrow.coachrow{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"rk cname tier" "note note note"}
+.rrow.coachrow .cname{grid-area:cname;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rrow.coachrow .cname small{color:var(--muted);font-weight:500;margin-right:4px}
+.coach{border:1px dashed var(--warn)}
+.coach-h{font-family:var(--font-display);font-size:20px;letter-spacing:.04em;text-transform:uppercase;color:var(--warn)}
 
 /* roster */
 .rlist{display:flex;flex-direction:column;gap:6px}
@@ -391,6 +401,55 @@ const Engine = (() => {
     }
   }
 
+  function restInHalves(segs, players, editable, gameIdx, maxRun){
+    const lvl = p => ['core', 'near', 'flex'].includes(p.tier) ? p.tier : 'dev';
+    const tierOf = {};
+    players.forEach(p => tierOf[p.id] = lvl(p));
+    const strain = () => {
+      let tot = 0;
+      players.forEach(p => {
+        let run = 0, q = null;
+        gameIdx.forEach(i => { const g = segs[i]; if (g.q !== q){ run = 0; q = g.q; } if (g.lineup.includes(p.id)){ run += g.len; if (run > maxRun + 0.01) tot += g.len; } else run = 0; });
+      });
+      return tot;
+    };
+    const ids = players.map(p => p.id);
+    // A swap is fine between two players of the same level, or between a core and a near-core player as long as
+    // at least 3 core stay on the floor (near core is first off the bench).
+    const nCore = l => l.filter(v => tierOf[v] === 'core').length;
+    const ok = (i, x, y) => tierOf[x] === tierOf[y]
+      || (tierOf[x] === 'near' && tierOf[y] === 'core')
+      || (tierOf[x] === 'core' && tierOf[y] === 'near' && nCore(segs[i].lineup) - 1 >= 3);
+    let best = strain();
+    for (let pass = 0; pass < 40 && best > 0; pass++){
+      let improved = false;
+      outer: for (const i of editable) for (const x of segs[i].lineup.slice()) for (const y of ids){
+        if (y === x || !ok(i, x, y) || segs[i].lineup.includes(y)) continue;
+        for (const k of editable){
+          if (k === i || !segs[k].lineup.includes(y) || segs[k].lineup.includes(x) || !ok(k, y, x)) continue;
+          const a = segs[i].lineup, b = segs[k].lineup;
+          segs[i].lineup = a.map(v => v === x ? y : v); segs[k].lineup = b.map(v => v === y ? x : v);
+          const sc = strain();
+          if (sc < best - 0.01){ best = sc; improved = true; break outer; }
+          segs[i].lineup = a; segs[k].lineup = b;
+        }
+      }
+      if (improved) continue;
+      const mm = minutes(segs);
+      outer2: for (const i of editable) for (const x of segs[i].lineup.slice()){
+        const ys = ids.filter(y => y !== x && ok(i, x, y) && !segs[i].lineup.includes(y)).sort((a, b) => ((mm[a] || {g:0}).g - (mm[b] || {g:0}).g));
+        for (const y of ys){
+          const a = segs[i].lineup;
+          segs[i].lineup = a.map(v => v === x ? y : v);
+          const sc = strain();
+          if (sc < best - 0.01){ best = sc; improved = true; break outer2; }
+          segs[i].lineup = a;
+        }
+      }
+      if (!improved) break;
+    }
+  }
+
   /*
    segs: from makeSegments (lineups of locked segments are kept)
    players: [{id, tier:'core'|'dev', rank}] who can still play
@@ -422,6 +481,59 @@ const Engine = (() => {
     const free = gameIdx.filter(i => !isLocked(segs[i], i));
     const freeMin = free.reduce((a, i) => a + segs[i].len, 0);
 
+    if (s.coreMode === 'growth'){
+      // Growth games: core players sit more so the near-core and flex players (the next leaders) run the floor with the
+      // developing players. Everyone shares one pool of minutes by weight: at most 2 core on at once, and a leader on the
+      // floor every stretch when one is here. The usual rules (3 core minimum, flex kept apart from developing) are off.
+      // Stella (near core) still finishes at or above Ava (flex).
+      const GW = {core:0.7, near:1.6, flex:1.3, dev:1};
+      const wOf = p => GW[p.tier] ?? 1;
+      const all = players.slice().sort(byRank);
+      const k = Math.min(5, all.length);
+      const tgt = {}, wg = {};
+      all.forEach(p => wg[p.id] = wOf(p));
+      waterfill(all, k * freeMin + all.reduce((a, p) => a + got[p.id], 0), wg, totalGame, tgt);
+      // Alternate strongest and newest so the fives mix.
+      const mix = {};
+      { let lo = 0, hi = all.length - 1, n = 0; while (lo <= hi){ mix[all[lo++].id] = n++; if (lo <= hi) mix[all[hi--].id] = n++; } }
+      // Nobody plays more than a quarter without a rest; with halves (no quarter break) that's half a half.
+      const maxRun = s.periods === 2 ? s.qLen / 2 : s.qLen;
+      const runBefore = (id, i) => {
+        let t = 0;
+        for (let j = i - 1; j >= 0; j--){ const h = segs[j]; if (h.kind !== 'game' || h.q !== segs[i].q || !h.lineup.includes(id)) break; t += h.len; }
+        return t;
+      };
+      const isLeader = p => p.tier === 'near' || p.tier === 'flex';
+      free.forEach(i => {
+        const g = segs[i];
+        const prev = i > 0 && segs[i-1].kind === 'game' ? new Set(segs[i-1].lineup) : new Set();
+        const tired = {};
+        all.forEach(p => tired[p.id] = runBefore(p.id, i) + g.len > maxRun + 0.01 ? 1 : 0);
+        // Share of her minutes still owed, so each player's time is spread through the game.
+        const owed = p => (tgt[p.id] - got[p.id]) / Math.max(tgt[p.id], 0.01);
+        const order = all.slice().sort((a, b) => {
+          if (tired[a.id] !== tired[b.id]) return tired[a.id] - tired[b.id];
+          const d = owed(b) - owed(a);
+          if (Math.abs(d) > 0.01) return d;
+          const pa = prev.has(a.id) ? 1 : 0, pb = prev.has(b.id) ? 1 : 0;
+          if (pa !== pb) return pa - pb;
+          const sa = season[a.id] ?? 0, sb = season[b.id] ?? 0;
+          if (Math.abs(sa - sb) > 0.01) return sa - sb;
+          return mix[a.id] - mix[b.id];
+        });
+        const sel = []; let nc = 0;
+        for (const p of order){ if (sel.length === k) break; if (p.tier === 'core'){ if (nc >= 2) continue; nc++; } sel.push(p); }
+        for (const p of order){ if (sel.length === k) break; if (!sel.includes(p)) sel.push(p); }
+        if (!sel.some(isLeader)){
+          const L = order.find(p => isLeader(p) && !sel.includes(p));
+          let j = -1;
+          for (let x = sel.length - 1; x >= 0; x--) if (!isLeader(sel[x])){ j = x; break; }
+          if (L && j >= 0) sel[j] = L;
+        }
+        g.lineup = sel.map(p => p.id);
+        sel.forEach(p => got[p.id] += g.len);
+      });
+    } else {
     const target = {}, w = {};
     // Near-core players get nearly a core share; flex players a smaller one (more than developing, less than the starters).
     const MULT = {core:1, near:NEAR_W, flex:0.6};
@@ -512,6 +624,13 @@ const Engine = (() => {
       dIds.forEach(id => got[id] += g.len);
       g.lineup = [...cIds, ...dIds];
     });
+      // Halves have no quarter break, so players would otherwise go a whole half without rest. Keep shifts the same
+      // as in quarters: nobody on for more than half a half in a row. Fix long runs by trading stretches between two
+      // players of the same level (totals stay the same); if no trade works, the stretch goes to a fresh teammate of
+      // the same level who has played least. Swaps only happen between players of the same level (or core and near core
+      // with 3 core still on), so every floor rule above stays intact.
+      if (s.periods === 2) restInHalves(segs, players, free.filter(i => !fixed[i]), gameIdx, s.qLen / 2);
+    }
 
     // 5th quarter: developing players play all of it (shared only if there are more than 5).
     // Open spots go to flex players next (they're still developing, lowest-ranked first), and only then
@@ -604,11 +723,18 @@ if (!S.v3){ const st = S.roster.find(p => p.id === 'pstella'); if (st && st.tier
   if (S.settings){ S.settings.fifthSubs = 1; delete S.settings.flexFifth; } S.v3 = 1; }
 // v4: real quarters are 6 minutes and the 5th quarter is 7.
 if (!S.v4){ if (S.settings){ S.settings.qLen = 6; S.settings.fifthLen = 7; } S.v4 = 1; }
+// v5: halves keep the same 3:00 shifts as quarters (12-minute halves, 4 subs each); time options center on 6-minute quarters.
+if (!S.v5){
+  const o = S.settings;
+  if (o){ if (o.periods === 2){ if (![10, 12, 14].includes(o.qLen)) o.qLen = 12; o.subsPerQ = 4; }
+    else { if (![5, 6, 7].includes(o.qLen)) o.qLen = 6; if (![1, 2, 3].includes(o.subsPerQ)) o.subsPerQ = 2; } }
+  S.v5 = 1;
+}
 S.settings = {...DEFAULT_SETTINGS, ...(S.settings || {})};
 S.here = S.here || {};
 S.history = S.history || [];
 S.tab = S.tab || 'today';
-const UI = {armed:null, sheet:null};
+const UI = {armed:null, sheet:null, coach:false};
 
 /* ---------- helpers ---------- */
 const $ = sel => document.querySelector(sel);
@@ -616,7 +742,11 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const ranked = () => S.roster.map((p, i) => ({...p, rank:i}));
 const byId = id => S.roster.find(p => p.id === id);
 const rankOf = id => { const i = S.roster.findIndex(p => p.id === id); return i < 0 ? 99 : i; };
-const sortIds = ids => ids.slice().sort((a, b) => rankOf(a) - rankOf(b));
+// Every game screen lists players by jersey number, then name. Rank and level stay in the data and the coach panel.
+const jersey = p => { const n = parseInt(p.num, 10); return Number.isFinite(n) ? n : Infinity; };
+const shown = () => ranked().sort((a, b) => (jersey(a) - jersey(b)) || a.name.localeCompare(b.name, undefined, {numeric:true}));
+const shownAt = id => { const i = shown().findIndex(p => p.id === id); return i < 0 ? 99 : i; };
+const sortIds = ids => ids.slice().sort((a, b) => shownAt(a) - shownAt(b));
 const isHere = id => S.here[id] !== false;
 const fmt = Engine.fmt;
 const tierWord = t => t === 'core' ? 'Core' : t === 'near' ? 'Near core' : t === 'flex' ? 'Flex' : 'Dev';
@@ -645,7 +775,9 @@ function planKey(){
   return JSON.stringify([S.roster.filter(p => isHere(p.id)).map(p => p.id + p.tier).sort(), S.roster.map(p => p.id).join(','), S.settings]);
 }
 function periodWord(s){ return s.periods === 2 ? 'Half' : 'Quarter'; }
-function lenOptions(s){ return s.periods === 2 ? [14, 16, 18, 20] : [6, 7, 8, 10]; }
+// Times center on 6-minute quarters. Halves double the sub count so a shift is as long as in quarters (players tire).
+function lenOptions(s){ return s.periods === 2 ? [10, 12, 14] : [5, 6, 7]; }
+function subOptions(s){ return s.periods === 2 ? [2, 4, 6] : [1, 2, 3]; }
 function toast(msg){
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toast._t); toast._t = setTimeout(() => t.hidden = true, 2200);
@@ -672,18 +804,19 @@ const tierId = id => { const p = byId(id); return p ? tierOf(p) : ''; };
 // Every core player is here (and playing 1 developing player): then flex players never share the floor with a developing player.
 function flexApart(){
   const P = S.plan;
+  if (P.s.coreMode === 'growth') return false;
   return P.s.devOnFloor === 1 && P.present.filter(id => !P.out.includes(id) && tierId(id) === 'core').length >= 5;
 }
 // What's wrong with a real-game stretch, if anything (only happens from a hand edit): fewer than 3 core while more
 // are available, or a flex player beside a developing player while every core player is here.
 function lineupWarn(g){
   const P = S.plan;
-  if (!g || g.kind !== 'game') return null;
+  if (!g || g.kind !== 'game' || P.s.coreMode === 'growth') return null;
   const avail = P.present.filter(id => !P.out.includes(id) && tierId(id) === 'core').length;
   const n = g.lineup.filter(id => tierId(id) === 'core').length;
-  if (n < Math.min(3, avail)) return {tag:n + ' core', msg:'only ' + n + ' core on the floor'};
+  if (n < Math.min(3, avail)) return {tag:'Check five', msg:'fewer than 3 of your top players on the floor'};
   const f = g.lineup.find(id => tierId(id) === 'flex');
-  if (f && flexApart() && g.lineup.some(id => tierId(id) === 'dev')) return {tag:pname(f, false) + ' + dev', msg:pname(f, false) + ' is on with a developing player'};
+  if (f && flexApart() && g.lineup.some(id => tierId(id) === 'dev')) return {tag:'Check five', msg:'this five breaks your rotation rules'};
   return null;
 }
 function changes(a, b){
@@ -720,7 +853,7 @@ function bestReplacement(cur, outId){
   const fewest = ids => ids.slice().sort((a, b) => ((m[a] || {g:0}).g - (m[b] || {g:0}).g) || rankOf(a) - rankOf(b));
   // Losing a core player would leave fewer than 3 core on the floor: bring in a core player if one is on the bench.
   const isCoreId = id => { const p = byId(id); return !!p && tierOf(p) === 'core'; };
-  if (g.lineup.filter(id => id !== outId && isCoreId(id)).length < Math.min(3, players.filter(p => tierOf(p) === 'core').length)){
+  if (P.s.coreMode !== 'growth' && g.lineup.filter(id => id !== outId && isCoreId(id)).length < Math.min(3, players.filter(p => tierOf(p) === 'core').length)){
     const c = ideal.find(isCoreId) || fewest(bench.filter(isCoreId))[0];
     if (c) return c;
   }
@@ -818,9 +951,9 @@ function situationHTML(){
   const ins = sortIds(five.filter(id => !nx.lineup.includes(id))), outs = sortIds(nx.lineup.filter(id => !five.includes(id)));
   return `<div class="situ ${sit.kind}"><span class="eyebrow">${head}</span>
     <b>${sit.kind === 'close' ? 'Suggest your best five next' : 'Good stretch for development minutes'}</b>
-    <div class="five">${sortIds(five).map(id => { const p = byId(id); return `<span class="${p ? tierOf(p) : ''} ${ins.includes(id) ? 'new' : ''}">${esc(pname(id))}</span>`; }).join('')}</div>
+    <div class="five">${sortIds(five).map(id => `<span class="${ins.includes(id) ? 'new' : ''}">${esc(pname(id))}</span>`).join('')}</div>
     <span class="cue">Instead of the plan: ${ins.map((id, k) => esc(pname(id, false)) + ' for ' + esc(pname(outs[k], false))).join(', ')}.</span>
-    <span class="cue">${sit.kind === 'close' ? 'Changes the next stretch only. Developing players who lose minutes get first call on extra time in later games.' : 'Changes the next stretch only. The rest of the game re-balances.'}</span>
+    <span class="cue">${sit.kind === 'close' ? 'Changes the next stretch only. Anyone who loses minutes gets first call on extra time in later games.' : 'Changes the next stretch only. The rest of the game re-balances.'}</span>
     <button class="btn small" data-act="useSuggestion">Use this five next</button></div>`;
 }
 function projection(){
@@ -829,87 +962,84 @@ function projection(){
   const players = ranked().filter(p => isHere(p.id));
   Engine.allocate(segs, players, s, {season:seasonAvg()});
   const m = Engine.minutes(segs);
-  const grp = t => players.filter(p => tierOf(p) === t).map(p => m[p.id] || {g:0, f:0});
+  const mm = p => m[p.id] || {g:0, f:0};
   const range = arr => arr.length ? [Math.min(...arr), Math.max(...arr)] : null;
-  const out = {};
-  TIERS.forEach(([t]) => { const g = grp(t); out[t] = {n:g.length, g:range(g.map(x => x.g)), f:range(g.map(x => x.f))}; });
+  const pack = list => { const g = list.map(mm); return {n:g.length, g:range(g.map(x => x.g)), f:range(g.map(x => x.f))}; };
+  const out = {all:pack(players), zero:players.filter(p => mm(p).g < 0.01).length};
+  TIERS.forEach(([t]) => out[t] = pack(players.filter(p => tierOf(p) === t)));
   return out;
 }
 
 /* ---------- views ---------- */
 function field(label, key, options, help){
   const cur = S.settings[key];
-  return `<div class="field"><span class="flabel">${label}</span>
+  return `<div class="field">${label ? `<span class="flabel">${label}</span>` : ''}
     <div class="segc" role="group" aria-label="${esc(label)}">${options.map(([v, t]) =>
       `<button data-act="set" data-key="${key}" data-val="${esc(JSON.stringify(v))}" aria-pressed="${cur === v}">${t}</button>`).join('')}</div>
     ${help ? `<p class="help">${help}</p>` : ''}</div>`;
 }
 
+const PLAN_HELP = {
+  even:'Your top players split their minutes evenly.',
+  balanced:'Higher-ranked players play a little more.',
+  win:'Your top players carry the most minutes.',
+  growth:'Your most experienced players sit more, so the next leaders run the floor with the newer players. For games where the result matters less.',
+};
+const rng = r => !r ? '–' : (Math.round(r[0] * 10) === Math.round(r[1] * 10) ? mins(r[0]) : mins(r[0]) + '–' + mins(r[1]));
+
 function viewToday(){
-  const R = ranked(), s = S.settings;
-  const core = R.filter(p => tierOf(p) === 'core'), near = R.filter(p => tierOf(p) === 'near'), flex = R.filter(p => tierOf(p) === 'flex'), dev = R.filter(p => tierOf(p) === 'dev');
-  const hn = near.filter(p => isHere(p.id)).length;
-  const hk = core.filter(p => isHere(p.id)).length, hf = flex.filter(p => isHere(p.id)).length + hn;
-  const hc = hk + hf, hd = dev.filter(p => isHere(p.id)).length;
-  const row = p => `<button class="prow ${isHere(p.id) ? '' : 'is-out'}" data-act="toggleHere" data-id="${p.id}" aria-pressed="${isHere(p.id)}">
-      <span class="rk">${p.rank + 1}</span><span class="nm">${nameHTML(p.id)}${p.note ? `<em>${esc(p.note)}</em>` : ''}</span>
-      <span class="tag ${p.tier}">${tierWord(p.tier)}</span><span class="st">${isHere(p.id) ? 'Here' : 'Out'}</span></button>`;
+  const R = shown(), s = S.settings;
+  const here = R.filter(p => isHere(p.id)).length;
+  // Short-handed checks (levels stay hidden; the warning doesn't say who).
+  const hk = R.filter(p => isHere(p.id) && tierOf(p) === 'core').length;
+  const hc = R.filter(p => isHere(p.id) && tierOf(p) !== 'dev').length;
+  const short = s.coreMode !== 'growth' && ((hc > 0 && hc <= 5 - s.devOnFloor) || (hk > 0 && hk <= 3 && hc > 5 - s.devOnFloor));
+  const row = (p, n) => `<button class="prow ${isHere(p.id) ? '' : 'is-out'}" data-act="toggleHere" data-id="${p.id}" aria-pressed="${isHere(p.id)}">
+      <span class="rk">${n + 1}</span><span class="nm">${nameHTML(p.id)}</span><span></span><span class="st">${isHere(p.id) ? 'Here' : 'Out'}</span></button>`;
   const pr = projection();
-  const rng = r => !r ? '–' : (Math.round(r[0]) === Math.round(r[1]) ? mins(r[0]) : mins(r[0]) + '–' + mins(r[1]));
-  const len = s.qLen / s.subsPerQ;
-  const mode = {even:'Every core player gets about the same minutes.', balanced:'Higher-ranked core players play a little more.', win:'Your top players carry the most minutes.'}[s.coreMode];
-  const pw = periodWord(s).toLowerCase();
+  const per = s.qLen / s.subsPerQ, pw = periodWord(s).toLowerCase();
   const building = S.plan && (S.plan.cur != null || S.plan.segs.some(g => g.locked));
   return `
   ${!isStandalone() && !S.installDismissed ? installCard() : ''}
   <section class="block">
-    <div class="block-head"><h2>Who's here today?</h2><p class="sub num">${hc + hd} here · ${hk} core${near.length ? ' · ' + hn + ' near core' : ''}${flex.length ? ' · ' + (hf - hn) + ' flex' : ''} · ${hd} developing</p></div>
+    <div class="block-head"><h2>Who's here today?</h2><p class="sub num">${here} of ${R.length} here</p></div>
     ${S.sample ? `<div class="note"><span><b>Sample roster.</b> Put in your real players on the Roster tab.</span><button class="btn small" data-act="tab" data-tab="roster">Edit roster</button></div>` : ''}
     <p class="help">Tap a player to mark them out (hurt, sick, missing).</p>
-    ${hc > 0 && hc <= 5 - s.devOnFloor ? `<div class="note"><span><b>Only ${hc} core${hf ? ' and flex' : ''} here.</b> They'll play the whole game${hc < 5 - s.devOnFloor ? ' and developing players fill the open spots' : ''}.${s.devOnFloor === 1 && hd >= 2 ? ' Switching to 3 core + 2 dev gives them a breather.' : ''}</span></div>` : ''}
-    ${hk > 0 && hk <= 3 && hc > 5 - s.devOnFloor ? `<div class="note"><span><b>Only ${hk} core here.</b> ${hk === 3 ? 'To keep 3 core on the floor, they play the whole game.' : 'They play the whole game.'}</span></div>` : ''}
-    <div class="plist">
-      <div class="grp"><span>Core</span><span class="num">${hk}/${core.length}</span></div>${core.map(row).join('')}
-      ${near.length ? `<div class="grp"><span>Near core · first off the bench</span><span class="num">${hn}/${near.length}</span></div>${near.map(row).join('')}` : ''}
-      ${flex.length ? `<div class="grp"><span>Flex · plays with core, plays the 5th Q</span><span class="num">${hf - hn}/${flex.length}</span></div>${flex.map(row).join('')}` : ''}
-      <div class="grp"><span>Developing</span><span class="num">${hd}/${dev.length}</span></div>${dev.map(row).join('')}
-    </div>
+    ${short ? `<div class="note"><span><b>Short-handed today.</b> Some players will play most or all of the game.</span></div>` : ''}
+    <div class="plist">${R.map(row).join('')}</div>
   </section>
 
   <section class="block">
-    <h2>Expected minutes</h2>
-    <div class="proj">${TIERS.filter(([t]) => pr[t].n).map(([t, label]) => { const x = pr[t];
-      return `<div class="${t}-c"><span class="eyebrow">${label} · ${x.n}</span><span class="big num">${rng(x.g)} <small>min</small></span><span class="help">${s.fifth && x.f && x.f[1] > 0 ? '+ ' + rng(x.f) + ' in the 5th Q' : 'in the real game'}</span></div>`; }).join('')}
+    <h2>Game plan</h2>
+    <div class="card fields">
+      ${field('', 'coreMode', [['even', 'Even'], ['balanced', 'Lean top'], ['win', 'Win now'], ['growth', 'Growth']], PLAN_HELP[s.coreMode])}
+      <div class="proj"><div><span class="eyebrow">Expected minutes · ${pr.all.n} players</span><span class="help">in the real game${s.fifth && pr.all.f && pr.all.f[1] > 0 ? ', plus the 5th quarter for some' : ''}</span><span class="big num">${rng(pr.all.g)} <small>min</small></span></div></div>
+      ${pr.zero ? `<div class="note"><span><b>${pr.zero} player${pr.zero > 1 ? 's' : ''} won't get into the real game</b> with these settings. Try shorter shifts or a different plan.</span></div>` : ''}
     </div>
   </section>
 
   <section class="block">
     <h2>Game format</h2>
     <div class="card fields">
-      ${field('Developing players on the floor in the real game', 'devOnFloor', [[1, '1'], [2, '2']], s.devOnFloor === 1 ? 'Always at least 3 core on the floor. With every core player here, flex players only play next to core and near-core players: they take the developing spot for their stretches.' : '3 core + 2 developing. Near-core and flex players only play the real game when a core player is missing.')}
-      ${field('Core minutes', 'coreMode', [['even', 'Even'], ['balanced', 'Lean top'], ['win', 'Win now']], mode)}
-      ${field('Best core players start the game', 'startStrong', [[true, 'Yes'], [false, 'No']])}
-      ${field('Best core players finish the game', 'finishStrong', [[true, 'Yes'], [false, 'No']])}
       ${field('Game is played in', 'periods', [[4, '4 quarters'], [2, '2 halves']])}
       ${field(periodWord(s) + ' length', 'qLen', lenOptions(s).map(v => [v, v + ' min']))}
-      ${field('Sub every', 'subsPerQ', [1, 2, 3, 4].map(n => [n, fmt(s.qLen / n)]), `${s.subsPerQ} line change${s.subsPerQ > 1 ? 's' : ''} per ${pw}, at dead balls near ${Array.from({length:s.subsPerQ}, (_, i) => fmt(s.qLen - i * len)).join(', ')}.`)}
+      ${field('Shift length', 'subsPerQ', subOptions(s).map(n => [n, fmt(s.qLen / n)]), `Subs at dead balls near ${Array.from({length:s.subsPerQ}, (_, i) => fmt(s.qLen - i * per)).join(', ')} each ${pw}.${s.periods === 2 ? ' Same shifts as in quarters, and nobody plays more than ' + fmt(s.qLen / 2) + ' in a row.' : ''}`)}
       ${field('5th quarter before the game', 'fifth', [[true, 'Yes'], [false, 'No']])}
-      ${s.fifth ? field('5th quarter length', 'fifthLen', [[6, '6 min'], [7, '7 min'], [8, '8 min'], [10, '10 min']]) : ''}
-      ${s.fifth ? field('5th quarter sub every', 'fifthSubs', [[1, 'No subs'], [2, fmt(s.fifthLen / 2)], [4, fmt(s.fifthLen / 4)]]) : ''}
+      ${s.fifth ? field('5th quarter length', 'fifthLen', [[6, '6 min'], [7, '7 min'], [8, '8 min']]) : ''}
+      ${s.fifth ? field('5th quarter shifts', 'fifthSubs', [[1, 'Whole quarter'], [2, fmt(s.fifthLen / 2)]]) : ''}
     </div>
   </section>
 
   <section class="block">
     <h2>Game situations</h2>
     <div class="card fields">
-      ${field('Suggest lineups from the score', 'suggest', [[true, 'Yes'], [false, 'No']], 'Type the score at each sub in live mode. Close late: it suggests your best five (no developing player). Big lead (or out of reach): it suggests a second developing player, with 3 core staying on. You decide; nothing changes until you tap it.')}
+      ${field('Suggest lineups from the score', 'suggest', [[true, 'Yes'], [false, 'No']], 'Type the score at each sub in live mode. Close late: it suggests your strongest five. Big lead (or out of reach): it suggests more minutes for newer players. You decide; nothing changes until you tap it.')}
       ${s.suggest ? field('Close game means within', 'closeWithin', [[4, '4 pts'], [6, '6 pts'], [8, '8 pts']], 'Checked from the middle of the 3rd quarter on.') : ''}
       ${s.suggest ? field('Big lead means up by', 'bigLead', [[10, '10 pts'], [15, '15 pts'], [20, '20 pts']], `After the 1st quarter. In the 4th, ${s.bigLead - 5}+ counts. Down ${s.bigLead + 5}+ in the 2nd half counts too.`) : ''}
     </div>
   </section>
 
-  ${armBtn('build', 'Build today\'s rotation', 'Replace the rotation in progress?', 'build', building, 'btn primary big')}
-  <p class="help">Developing players play the whole 5th quarter${flex.length ? ', with flex players filling any open spot' : ''}. Core and near-core players skip it. In the real game the floor always has at least 3 core players and ${s.devOnFloor === 1 ? '1 developing player' : '2 developing players'}, and minutes are spread as evenly as that allows.</p>`;
+  ${armBtn('build', 'Build today\'s rotation', 'Replace the rotation in progress?', 'build', building, 'btn primary big')}`;
 }
 
 /* ---------- home screen install ---------- */
@@ -952,7 +1082,7 @@ function liveCard(){
   const P = S.plan, segs = P.segs, s = P.s;
   if (P.cur == null){
     return `<div class="card" style="display:flex;flex-direction:column;gap:10px">
-      <div><span class="eyebrow">Game time</span><p class="help" style="margin-top:4px">Step through the game one sub at a time and type the score at each sub. In close games it suggests your strongest five; in lopsided games, extra development minutes. If a player gets hurt, tap her name.</p></div>
+      <div><span class="eyebrow">Game time</span><p class="help" style="margin-top:4px">Step through the game one sub at a time and type the score at each sub. In close games it suggests your strongest five; in lopsided games, more minutes for newer players. If a player gets hurt, tap her name.</p></div>
       <button class="btn primary big" data-act="liveStart">Start live mode</button></div>`;
   }
   if (P.cur >= segs.length){
@@ -976,7 +1106,7 @@ function liveCard(){
         (ins.length ? `<div class="io"><div><b class="in">IN</b> ${ins.map(id => esc(pname(id))).join(', ')}</div><div><b class="outx">OUT</b> ${outs.map(id => esc(pname(id))).join(', ')}</div></div>` : '<span>Same five stay on.</span>')}
       ${cue}
       <div class="nextfive"><span class="eyebrow">Next five · tap a name to change</span><div class="chips">${sortIds(nx.lineup).map(id => { const p = byId(id);
-        return `<button class="chip ${p ? tierOf(p) : ''}" data-act="pick" data-seg="${P.cur + 1}" data-id="${id}">${esc(p ? p.name : 'Removed')}</button>`; }).join('')}</div></div></div>`;
+        return `<button class="chip" data-act="pick" data-seg="${P.cur + 1}" data-id="${id}">${esc(p ? p.name : 'Removed')}</button>`; }).join('')}</div></div></div>`;
     if (mid && ins.length){
       const opts = [0.5, -0.5, -1, -1.5, -2].map(d => pe + d).filter(t => t < g.start - 0.2 && t > nx.end + 0.2);
       chips = `<div class="late"><span class="eyebrow">Sub went in at a different time? Tap it</span><div class="late-row">${opts.map(t =>
@@ -998,7 +1128,7 @@ function liveCard(){
     <div class="live-top"><span class="eyebrow">On the floor now</span><span class="eyebrow num">${P.cur + 1} of ${segs.length}</span></div>
     <div class="live-clock"><b>${Engine.segLabel(g, s)}</b><span class="num">${fmt(g.start)}–${fmt(nx && mid ? plannedEnd(g) : g.end)}</span></div>
     <div class="floor">${sortIds(g.lineup).map(id => { const p = byId(id); return `<button class="floor-p" data-act="pick" data-seg="${P.cur}" data-id="${id}">
-      <span class="jn">${p && p.num ? esc(p.num) : '–'}</span><span class="fn">${esc(p ? p.name : 'Removed')}</span><span class="tag ${p ? p.tier : ''}">${p ? tierWord(p.tier) : ''}</span></button>`; }).join('')}</div>
+      <span class="jn">${p && p.num ? esc(p.num) : '–'}</span><span class="fn">${esc(p ? p.name : 'Removed')}</span></button>`; }).join('')}</div>
     ${scoreRow}
     ${nextHTML}
     <div id="situ">${situationHTML()}</div>
@@ -1018,23 +1148,20 @@ function gridHTML(){
     else groups.push({lab, n:1, i});
   });
   const firstOf = new Set(groups.map(g => g.i));
-  const R = ranked().filter(p => P.present.includes(p.id));
+  const R = shown().filter(p => P.present.includes(p.id));
   const row = p => {
     const mm = m[p.id] || {g:0, f:0};
     const out = P.out.includes(p.id);
     return `<tr class="${out ? 'isout' : ''}"><td class="pcol">${nameHTML(p.id)}${out ? ' <span class="tag out">Out</span>' : ''}</td>${segs.map((g, i) =>
-      `<td class="cell ${g.lineup.includes(p.id) ? 'on ' + p.tier : ''} ${i === P.cur ? 'cur' : ''} ${firstOf.has(i) && i > 0 ? 'gsep' : ''}"><i></i></td>`).join('')}
+      `<td class="cell ${g.lineup.includes(p.id) ? 'on' : ''} ${i === P.cur ? 'cur' : ''} ${firstOf.has(i) && i > 0 ? 'gsep' : ''}"><i></i></td>`).join('')}
       ${s.fifth ? `<td class="mcol f num">${mins(mm.f)}</td>` : ''}<td class="mcol num">${mins(mm.g)}</td></tr>`;
   };
-  const span = segs.length + 1 + (s.fifth ? 2 : 1);
-  const groupRows = TIERS.map(([t, label]) => { const g = R.filter(p => tierOf(p) === t);
-    return g.length ? `<tr class="sep"><td class="pcol">${label}</td><td colspan="${span - 1}"></td></tr>` + g.map(row).join('') : ''; }).join('');
   return `<div class="grid-wrap"><table class="rgrid">
     <thead><tr><th class="pcol" rowspan="2">Player</th>${groups.map(g => `<th colspan="${g.n}" class="${g.i > 0 ? 'gsep' : ''}">${g.lab}</th>`).join('')}
       ${s.fifth ? '<th class="mcol" rowspan="2">5th</th>' : ''}<th class="mcol" rowspan="2">Game</th></tr>
     <tr>${segs.map((g, i) => `<th class="num ${firstOf.has(i) && i > 0 ? 'gsep' : ''} ${i === P.cur ? 'cur' : ''}">${fmt(g.start)}</th>`).join('')}</tr></thead>
-    <tbody>${groupRows}</tbody></table></div>
-    <div class="legend"><span><i style="background:var(--core)"></i>Core on floor</span>${R.some(p => tierOf(p) === 'near') ? '<span><i style="background:var(--near)"></i>Near core on floor</span>' : ''}${R.some(p => tierOf(p) === 'flex') ? '<span><i style="background:var(--flex)"></i>Flex on floor</span>' : ''}<span><i style="background:var(--dev)"></i>Developing on floor</span><span><i style="background:var(--cell-off)"></i>Bench</span>${P.cur != null ? '<span><i style="background:var(--cur-col);outline:1px solid var(--line)"></i>Now</span>' : ''}</div>`;
+    <tbody>${R.map(row).join('')}</tbody></table></div>
+    <div class="legend"><span><i style="background:var(--accent)"></i>On floor</span><span><i style="background:var(--cell-off)"></i>Bench</span>${P.cur != null ? '<span><i style="background:var(--cur-col);outline:1px solid var(--line)"></i>Now</span>' : ''}</div>`;
 }
 
 function segCards(){
@@ -1056,11 +1183,11 @@ function segCards(){
     return `<article class="segcard ${state}">
       <header><span class="sl">${Engine.segLabel(g, s)}</span><span class="ck num">${fmt(g.start)}–${fmt(g.end)}</span>
         ${res[i] && res[i].d != null ? `<span class="res ${res[i].d > 0 ? 'pos' : res[i].d < 0 ? 'neg' : ''} num">${sign(res[i].d)} <small>${g.sc.us}–${g.sc.them}</small></span>` : ''}
-        ${g.situ ? `<span class="tag ${g.situ === 'close' ? 'core' : 'dev'}">${g.situ === 'close' ? 'Close' : 'Dev time'}</span>` : ''}
+        ${g.situ ? `<span class="tag situ-tag">${g.situ === 'close' ? 'Close game' : 'Big lead'}</span>` : ''}
         ${lineupWarn(g) ? `<span class="tag thin">${esc(lineupWarn(g).tag)}</span>` : ''}
         ${g.locked ? `<span class="ed">Edited <button class="btn link small" data-act="unlock" data-seg="${i}">Undo</button></span>` : ''}</header>
       <div class="chg">${chg}</div>
-      <div class="chips">${sortIds(g.lineup).map(id => { const p = byId(id); return `<button class="chip ${p ? p.tier : ''}" data-act="pick" data-seg="${i}" data-id="${id}">${p && p.num ? `<small>#${esc(p.num)}</small>` : ''}${esc(p ? p.name : 'Removed')}</button>`; }).join('')}</div>
+      <div class="chips">${sortIds(g.lineup).map(id => { const p = byId(id); return `<button class="chip" data-act="pick" data-seg="${i}" data-id="${id}">${p && p.num ? `<small>#${esc(p.num)}</small>` : ''}${esc(p ? p.name : 'Removed')}</button>`; }).join('')}</div>
     </article>`;
   }).join('');
 }
@@ -1095,33 +1222,59 @@ function viewRotation(){
   </section>`;
 }
 
-function viewRoster(){
-  const R = ranked();
+// Levels, ranking and notes live here, behind a button, so the rest of the app can be shown to anyone.
+// The panel closes whenever the coach leaves the Roster tab.
+function coachPanel(){
+  if (!UI.coach) return `<button class="btn" data-act="coach">Coach only: levels, ranking &amp; notes</button>`;
+  const R = ranked(), s = S.settings, pr = projection();
   const up = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg>';
   const dn = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
+  const planName = {even:'Even', balanced:'Lean top', win:'Win now', growth:'Growth'}[s.coreMode] || 'Lean top';
+  return `<div class="card fields coach">
+    <div class="block-head"><h3 class="coach-h">Coach only</h3><button class="btn small" data-act="coach">Hide</button></div>
+    <p class="help">Levels, ranking and notes never show on the game screens. This panel closes when you leave the Roster tab.</p>
+    <div class="field"><span class="flabel">Ranked best to newest · rank breaks ties</span>
+      <div class="rlist">${R.map((p, i) => `<div class="rrow coachrow">
+        <div class="rk-ctl"><button class="ib" data-act="move" data-id="${p.id}" data-dir="-1" aria-label="Move ${esc(p.name)} up" ${i === 0 ? 'disabled' : ''}>${up}</button><span>${i + 1}</span><button class="ib" data-act="move" data-id="${p.id}" data-dir="1" aria-label="Move ${esc(p.name)} down" ${i === R.length - 1 ? 'disabled' : ''}>${dn}</button></div>
+        <span class="cname">${nameHTML(p.id)}</span>
+        <select class="in-sel" id="tier-${p.id}" data-pf="tier" data-id="${p.id}" aria-label="Level for ${esc(p.name)}">${TIERS.map(([t, label]) => `<option value="${t}" ${tierOf(p) === t ? 'selected' : ''}>${label}</option>`).join('')}</select>
+        <input class="in-txt note-in" id="note-${p.id}" data-pf="note" data-id="${p.id}" value="${esc(p.note || '')}" placeholder="Strengths / role (e.g. best rebounder)" aria-label="Notes for ${esc(p.name)}" autocomplete="off">
+      </div>`).join('')}</div>
+    </div>
+    <div class="field"><span class="flabel">Expected minutes by level · ${planName}</span>
+      <div class="proj">${TIERS.filter(([t]) => pr[t].n).map(([t, label]) => { const x = pr[t];
+        return `<div class="${t}-c"><span class="eyebrow">${label} · ${x.n}</span><span class="help">${s.fifth && x.f && x.f[1] > 0 ? '+ ' + rng(x.f) + ' in the 5th Q' : 'in the real game'}</span><span class="big num">${rng(x.g)} <small>min</small></span></div>`; }).join('')}</div>
+    </div>
+    <span class="eyebrow">Floor rules for Even, Lean top and Win now</span>
+    ${field('Developing players on the floor', 'devOnFloor', [[1, '1'], [2, '2']], s.devOnFloor === 1 ? 'Always at least 3 core on the floor. With every core player here, flex players only play next to core and near-core players: they take the developing spot for their stretches.' : '3 core + 2 developing. Near-core and flex players only play the real game when a core player is missing.')}
+    ${field('Best core players start the game', 'startStrong', [[true, 'Yes'], [false, 'No']])}
+    ${field('Best core players finish the game', 'finishStrong', [[true, 'Yes'], [false, 'No']])}
+    <p class="help"><b>Growth</b> sets these aside: core players get the fewest minutes (never more than 2 on at once), near-core and flex players get the most with a leader on the floor every stretch, and developing players get more than usual.</p>
+    <p class="help"><b>Core</b> players make up most of the floor. <b>Near core</b> players are first off the bench: almost core minutes, no 5th quarter. <b>Flex</b> players sub in for core too, with fewer real-game minutes, and play the 5th quarter. <b>Developing</b> players play the whole 5th quarter plus a share of the developing spot.</p>
+  </div>`;
+}
+
+function viewRoster(){
   return `
   <section class="block">
-    <div class="block-head"><h2>Roster</h2><p class="sub">Ranked best to newest. Rank breaks ties.</p></div>
+    <div class="block-head"><h2>Roster</h2><p class="sub">Listed by jersey number</p></div>
     <div class="card team-in"><label class="flabel" for="team">Team name</label><input class="in-txt" id="team" data-team value="${esc(S.team)}" autocomplete="off"></div>
-    <div class="rlist">${R.map((p, i) => `<div class="rrow">
-      <div class="rk-ctl"><button class="ib" data-act="move" data-id="${p.id}" data-dir="-1" aria-label="Move ${esc(p.name)} up" ${i === 0 ? 'disabled' : ''}>${up}</button><span>${i + 1}</span><button class="ib" data-act="move" data-id="${p.id}" data-dir="1" aria-label="Move ${esc(p.name)} down" ${i === R.length - 1 ? 'disabled' : ''}>${dn}</button></div>
+    <div class="rlist">${shown().map(p => `<div class="rrow plain">
       <input class="in-txt num" id="num-${p.id}" data-pf="num" data-id="${p.id}" value="${esc(p.num)}" placeholder="#" inputmode="numeric" maxlength="3" aria-label="Jersey number">
       <input class="in-txt" id="name-${p.id}" data-pf="name" data-id="${p.id}" value="${esc(p.name)}" aria-label="Player name" autocomplete="off">
-      <select class="in-sel" id="tier-${p.id}" data-pf="tier" data-id="${p.id}" aria-label="Level">${TIERS.map(([t, label]) => `<option value="${t}" ${tierOf(p) === t ? 'selected' : ''}>${label}</option>`).join('')}</select>
       ${UI.armed === 'del-' + p.id ? `<button class="del armed" data-act="delPlayer" data-id="${p.id}">Remove</button>` : `<button class="del" data-act="arm" data-key="del-${p.id}" aria-label="Remove ${esc(p.name)}">×</button>`}
-      <input class="in-txt note-in" id="note-${p.id}" data-pf="note" data-id="${p.id}" value="${esc(p.note || '')}" placeholder="Strengths / role (e.g. best rebounder)" aria-label="Notes for ${esc(p.name)}" autocomplete="off">
     </div>`).join('')}</div>
     <div class="row-actions"><button class="btn" data-act="goBackup">Load roster code</button><button class="btn" data-act="addPlayer">Add player</button>${armBtn('reset', 'Reset to team roster', 'Erase changes and season?', 'resetAll', true, 'btn')}</div>
     ${isStandalone() ? '' : '<button class="btn" data-act="install">Add to Home Screen</button>'}
-    <p class="help"><b>Near core</b> players are first off the bench: almost core minutes, no 5th quarter. <b>Flex</b> players sub in for core too, with fewer real-game minutes, and play the 5th quarter.</p>
-    <p class="help"><b>Core</b> players make up most of the floor in the real game. <b>Developing</b> players get the 5th quarter plus a share of the one developing spot on the floor. Everything is saved on this phone.</p>
+    ${coachPanel()}
+    <p class="help">Everything is saved on this phone.</p>
   </section>`;
 }
 
 function viewSeason(){
   const H = S.history;
   if (!H.length) return `<div class="card empty"><h3>No games saved yet</h3><p>After a game, tap “Save minutes to season” on the Rotation tab. Saved minutes are used to even things out the next game.</p></div>${backupHTML()}`;
-  const R = ranked();
+  const R = shown();
   const stat = {};
   H.forEach(g => Object.entries(g.mins || {}).forEach(([id, m]) => { const t = stat[id] = stat[id] || {gp:0, g:0, f:0}; t.gp++; t.g += m.g; t.f += m.f; }));
   const rows = R.map(p => { const t = stat[p.id] || {gp:0, g:0, f:0}; return `<tr><td>${nameHTML(p.id)}</td><td>${t.gp}</td><td>${t.gp ? mins(t.g / t.gp) : '–'}</td><td>${t.gp ? mins(t.f / t.gp) : '–'}</td><td>${mins(t.g + t.f)}</td></tr>`; }).join('');
@@ -1157,11 +1310,11 @@ function impactHTML(){
   const slip = avgSlip();
   const timing = slip == null ? '' : `<p class="help">Mid-quarter subs have gone in ${slip >= 0 ? fmt(slip) + ' late' : fmt(-slip) + ' early'} on average.</p>`;
   if (!scored) return `<section class="block"><h2>On-floor impact</h2>
-    <div class="card"><p class="help">Type the score at each sub in live mode (it's optional) and this shows how the team does with each player on the floor. That tells you which developing player costs the least, and who to pair her with.</p></div>${timing}</section>`;
-  const R = ranked().filter(p => st[p.id] && st[p.id].on > 0);
+    <div class="card"><p class="help">Type the score at each sub in live mode (it's optional) and this shows how the team does with each player on the floor. That tells you which lineups work, and who to pair together.</p></div>${timing}</section>`;
+  const R = shown().filter(p => st[p.id] && st[p.id].on > 0);
   const rows = R.map(p => { const r = st[p.id];
     const perOn = r.on >= q ? r.od / r.on * q : null, perOff = r.off >= q ? r.fd / r.off * q : null;
-    return `<tr class="${r.on < 3 * q ? 'thin' : ''}"><td>${nameHTML(p.id)} <span class="tag ${p.tier}">${tierWord(p.tier)}</span></td><td>${mins(r.on)}</td><td>${sgn(r.od)}</td>
+    return `<tr class="${r.on < 3 * q ? 'thin' : ''}"><td>${nameHTML(p.id)}</td><td>${mins(r.on)}</td><td>${sgn(r.od)}</td>
       <td>${perOn == null ? '–' : sgn(perOn)}</td><td>${perOn == null || perOff == null ? '–' : sgn(perOn - perOff)}</td></tr>`; }).join('');
   return `<section class="block">
     <div class="block-head"><h2>On-floor impact</h2><p class="sub num">${mins(scored)} scored min</p></div>
@@ -1186,15 +1339,14 @@ function lineupsHTML(){
   if (!rows.length) return '';
   const q = S.settings.qLen || 7;
   const sgn = v => (v > 0.05 ? '+' : v < -0.05 ? '−' : '') + mins(Math.abs(v));
-  const devOf = r => r.ids.filter(id => { const p = byId(id); return p && tierOf(p) === 'dev'; });
   const sitLine = (k, label) => sit[k].n ? `<li><b>${label}</b> ${sit[k].n} stretch${sit[k].n > 1 ? 'es' : ''}, ${mins(sit[k].min)} min, ${sgn(sit[k].d)} points</li>` : '';
-  const sl = sitLine('close', 'Best five in close games:') + sitLine('dev', 'Development fives with a big lead:');
+  const sl = sitLine('close', 'Best five in close games:') + sitLine('dev', 'Fives with a big lead:');
   return `<section class="block">
     <div class="block-head"><h2>Lineups</h2><p class="sub">Most-used fives with the score tracked</p></div>
-    <div class="lus">${rows.map(r => `<div class="lu"><div class="lu-n">${r.ids.map(id => { const p = byId(id); return `<span class="${p ? tierOf(p) : ''}">${esc(p ? p.name : '?')}</span>`; }).join('')}</div>
+    <div class="lus">${rows.map(r => `<div class="lu"><div class="lu-n">${r.ids.map(id => { const p = byId(id); return `<span>${esc(p ? p.name : '?')}</span>`; }).join('')}</div>
       <div class="lu-s num"><span>${mins(r.min)} min</span><b class="${r.d > 0 ? 'pos' : r.d < 0 ? 'neg' : ''}">${sgn(r.d)}</b><span>${r.min >= q ? sgn(r.d / r.min * q) + ' per qtr' : ''}</span></div></div>`).join('')}</div>
     ${sl ? `<ul class="sitsum">${sl}</ul>` : ''}
-    <p class="help">Developing players are in purple, flex in teal, near core in gold. A five needs a few games together before its number means much.</p>
+    <p class="help">A five needs a few games together before its number means much.</p>
   </section>`;
 }
 
@@ -1216,12 +1368,12 @@ function sheetHTML(){
   const sh = UI.sheet;
   if (sh.type === 'pick'){
     const P = S.plan, g = P.segs[sh.seg], m = Engine.minutes(P.segs);
-    const bench = ranked().filter(p => P.present.includes(p.id) && !P.out.includes(p.id) && !g.lineup.includes(p.id));
+    const bench = shown().filter(p => P.present.includes(p.id) && !P.out.includes(p.id) && !g.lineup.includes(p.id));
     const me = byId(sh.id), mm = m[sh.id] || {g:0, f:0};
     const isNext = P.cur != null && sh.seg === P.cur + 1, onNow = isNext ? P.segs[P.cur].lineup : [];
     return `<h3>${isNext ? 'Next sub: ' : ''}${esc(pname(sh.id))}</h3>
       <p class="help">${Engine.segLabel(g, P.s)} ${fmt(g.start)}–${fmt(g.end)} · ${mins(mm.g)} min planned in the game${P.s.fifth ? ', ' + mins(mm.f) + ' in the 5th Q' : ''}</p>
-      ${bench.length ? `<div class="field"><span class="eyebrow">${isNext ? 'Who goes in instead?' : 'Swap in for this stretch'}</span><div class="opts">${bench.map(b => { const bm = m[b.id] || {g:0, f:0}; return `<button class="opt" data-act="swap" data-seg="${sh.seg}" data-out="${sh.id}" data-in="${b.id}"><span>${nameHTML(b.id)}${b.note ? `<em>${esc(b.note)}</em>` : ''}</span><span class="tag ${b.tier}">${tierWord(b.tier)}</span><small class="num">${onNow.includes(b.id) ? 'stays on' : mins(bm.g) + ' min'}</small></button>`; }).join('')}</div>
+      ${bench.length ? `<div class="field"><span class="eyebrow">${isNext ? 'Who goes in instead?' : 'Swap in for this stretch'}</span><div class="opts">${bench.map(b => { const bm = m[b.id] || {g:0, f:0}; return `<button class="opt" data-act="swap" data-seg="${sh.seg}" data-out="${sh.id}" data-in="${b.id}"><span>${nameHTML(b.id)}</span><span></span><small class="num">${onNow.includes(b.id) ? 'stays on' : mins(bm.g) + ' min'}</small></button>`; }).join('')}</div>
       <p class="help">Swapping locks this stretch. The rest of the game re-balances.</p></div>` : '<p class="help">Nobody is on the bench to swap in.</p>'}
       ${me ? `<button class="opt-danger" data-act="markOut" data-id="${sh.id}">Hurt / out for the rest of the game</button>` : ''}
       <button class="btn" data-act="closeSheet">Cancel</button>`;
@@ -1270,7 +1422,7 @@ function planText(){
     lines.push(line);
   });
   lines.push('', 'Minutes (game' + (s.fifth ? ' + 5th Q' : '') + '):');
-  ranked().filter(p => P.present.includes(p.id)).forEach(p => { const mm = m[p.id] || {g:0, f:0}; lines.push(`${pname(p.id)}: ${mins(mm.g)}${s.fifth ? ' + ' + mins(mm.f) : ''}`); });
+  shown().filter(p => P.present.includes(p.id)).forEach(p => { const mm = m[p.id] || {g:0, f:0}; lines.push(`${pname(p.id)}: ${mins(mm.g)}${s.fifth ? ' + ' + mins(mm.f) : ''}`); });
   return lines.join('\n');
 }
 
@@ -1296,12 +1448,19 @@ function rerenderLive(){
 
 /* ---------- actions ---------- */
 const A = {
-  tab(d){ S.tab = d.tab; UI.sheet = null; window.scrollTo(0, 0); },
+  tab(d){ S.tab = d.tab; UI.sheet = null; UI.coach = false; window.scrollTo(0, 0); },
+  coach(){ UI.coach = !UI.coach; },
   toggleHere(d){ S.here[d.id] = !isHere(d.id); },
   set(d){
-    const v = JSON.parse(d.val);
+    const v = JSON.parse(d.val), prev = S.settings[d.key];
     S.settings[d.key] = v;
-    if (d.key === 'periods' && !lenOptions(S.settings).includes(S.settings.qLen)) S.settings.qLen = v === 2 ? 14 : 6;
+    // Quarters <-> halves: same total time, same shift length.
+    if (d.key === 'periods' && v !== prev){
+      const f = v === 2 ? 2 : 0.5;
+      S.settings.qLen *= f; S.settings.subsPerQ *= f;
+      if (!lenOptions(S.settings).includes(S.settings.qLen)) S.settings.qLen = v === 2 ? 12 : 6;
+      if (!subOptions(S.settings).includes(S.settings.subsPerQ)) S.settings.subsPerQ = v === 2 ? 4 : 2;
+    }
   },
   arm(d){ UI.armed = d.key; return 'keepArm'; },
   build(){ buildPlan(); S.tab = 'rotation'; window.scrollTo(0, 0); toast('Rotation built'); },
