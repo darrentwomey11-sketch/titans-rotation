@@ -406,6 +406,41 @@ const Engine = (() => {
     }
   }
 
+  // Nobody plays the whole real game without a break: anyone on for every stretch comes off for one. The swap-in is a
+  // bench player of the same level if possible, then any core / near-core / flex player keeping 3 core on and a flex
+  // player away from a developing player when every core player is here. If no swap fits those rules, the break
+  // still wins (short-handed games): any bench player comes in for one stretch.
+  function ensureBreak(segs, players, editable, gameIdx, growth){
+    if (gameIdx.length < 2 || players.length <= 5) return;
+    const byId = {};
+    players.forEach(p => byId[p.id] = p);
+    const isDev = id => !['core', 'near', 'flex'].includes((byId[id] || {}).tier);
+    const coreN = players.filter(x => x.tier === 'core').length;
+    const allCore = coreN >= 5;
+    const played = id => gameIdx.reduce((a, i) => a + (segs[i].lineup.includes(id) ? segs[i].len : 0), 0);
+    const full = id => gameIdx.every(i => segs[i].lineup.includes(id));
+    // Spread breaks out: a stretch that already gave someone a break goes last, then the one with the most core left.
+    const used = new Set();
+    const coreLeft = (i, pid) => segs[i].lineup.filter(id => id !== pid && byId[id] && byId[id].tier === 'core').length;
+    const tryBreak = (p, strict) => {
+      const order = editable.slice().reverse().sort((a, b) => ((used.has(a) ? 1 : 0) - (used.has(b) ? 1 : 0)) || (coreLeft(b, p.id) - coreLeft(a, p.id)));
+      for (const i of order){
+        const g = segs[i];
+        if (!g.lineup.includes(p.id)) continue;
+        const rest = g.lineup.filter(id => id !== p.id);
+        const nCore = rest.filter(id => byId[id] && byId[id].tier === 'core').length;
+        const ok = q => !g.lineup.includes(q.id) && !gameIdx.every(j => j === i || segs[j].lineup.includes(q.id))
+          && (!strict || (isDev(q.id) === isDev(p.id)
+            && (growth || q.tier === 'core' || nCore >= Math.min(3, coreN))
+            && (growth || !allCore || !((q.tier === 'flex' && rest.some(isDev)) || (isDev(q.id) && rest.some(id => byId[id].tier === 'flex'))))));
+        const subs = players.filter(ok).sort((a, b) => ((a.tier === p.tier ? 0 : 1) - (b.tier === p.tier ? 0 : 1)) || ((isDev(a.id) === isDev(p.id) ? 0 : 1) - (isDev(b.id) === isDev(p.id) ? 0 : 1)) || (played(a.id) - played(b.id)) || a.rank - b.rank);
+        if (subs.length){ g.lineup = rest.concat(subs[0].id); used.add(i); return true; }
+      }
+      return false;
+    };
+    players.forEach(p => { if (full(p.id)) tryBreak(p, true) || tryBreak(p, false); });
+  }
+
   function restInHalves(segs, players, editable, gameIdx, maxRun){
     const lvl = p => ['core', 'near', 'flex'].includes(p.tier) ? p.tier : 'dev';
     const tierOf = {};
@@ -540,6 +575,63 @@ const Engine = (() => {
         g.lineup = sel.map(p => p.id);
         sel.forEach(p => got[p.id] += g.len);
       });
+    } else if (s.coreMode === 'win'){
+      // Win now: each developing player gets one real-game shift, spread through the middle of the game, and every
+      // other spot goes to core, near-core and flex players (top-ranked play the most). Start and finish with the
+      // best five when asked. Developing players still play the whole 5th quarter.
+      const good = core;
+      const isCoreP = p => p.tier === 'core';
+      // With every core player here, a flex player never plays beside a developing player.
+      const keepApart = good.filter(isCoreP).length >= 5;
+      const first = gameIdx[0], last = gameIdx[gameIdx.length - 1];
+      const ends = [];
+      if (s.startStrong && free.includes(first)) ends.push(first);
+      if (s.finishStrong && free.includes(last) && last !== first) ends.push(last);
+      // Developing players still owed their shift (a mid-game re-plan keeps shifts already played).
+      const owed = dev.filter(p => got[p.id] < 0.01)
+        .sort((a, b) => ((season[a.id] ?? 0) - (season[b.id] ?? 0)) || (plusW(b) - plusW(a)) || a.rank - b.rank);
+      let cand = free.filter(i => !ends.includes(i));
+      if (!cand.length) cand = free.slice();
+      const devAt = {};
+      free.forEach(i => devAt[i] = []);
+      if (cand.length) owed.forEach((p, j) => devAt[cand[Math.floor((j + 0.5) * cand.length / owed.length) % cand.length]].push(p.id));
+      const kAt = i => Math.max(0, Math.min(5 - devAt[i].length, good.length));
+      const W = {core:1, near:NEAR_W, flex:0.6};
+      const tg = {}, wv = {};
+      good.forEach((p, r) => wv[p.id] = coreWeight('win', r, good.length) * (W[p.tier] ?? 1) * plusW(p));
+      const restLen = Math.max(...gameIdx.map(i => segs[i].len));
+      const cap = good.length > 5 ? Math.max(0, totalGame - restLen) : totalGame;
+      waterfill(good, free.reduce((a, i) => a + kAt(i) * segs[i].len, 0) + good.reduce((a, p) => a + got[p.id], 0), wv, cap, tg);
+      const minC = Math.min(3, good.filter(isCoreP).length);
+      free.forEach(i => {
+        const g = segs[i], k = kAt(i), withDev = devAt[i].length > 0;
+        const prev = i > 0 && segs[i-1].kind === 'game' ? new Set(segs[i-1].lineup) : new Set();
+        const pool = good.filter(p => !(withDev && keepApart && p.tier === 'flex'));
+        let sel;
+        if (ends.includes(i)) sel = pool.slice(0, k);
+        else {
+          const order = pool.slice().sort((a, b) => {
+            const na = tg[a.id] - got[a.id], nb = tg[b.id] - got[b.id];
+            if (Math.abs(na - nb) > 0.01) return nb - na;
+            const pa = prev.has(a.id) ? 1 : 0, pb = prev.has(b.id) ? 1 : 0;
+            if (pa !== pb) return pa - pb;
+            return a.rank - b.rank;
+          });
+          sel = order.slice(0, k);
+          const short = minC - sel.filter(isCoreP).length;
+          if (short > 0){
+            const add = order.filter(p => isCoreP(p) && !sel.includes(p)).slice(0, short);
+            const drop = sel.filter(p => !isCoreP(p)).slice(-add.length);
+            sel = sel.filter(p => !drop.includes(p)).concat(add);
+          }
+        }
+        let ids = [...sel.map(p => p.id), ...devAt[i]];
+        // Not enough core / near-core / flex players here to fill the five: developing players fill in, fewest minutes first.
+        if (ids.length < 5) ids = ids.concat(dev.filter(p => !ids.includes(p.id)).sort((a, b) => (got[a.id] - got[b.id]) || a.rank - b.rank).slice(0, 5 - ids.length).map(p => p.id));
+        g.lineup = ids;
+        ids.forEach(id => got[id] += g.len);
+      });
+      if (s.periods === 2) restInHalves(segs, players, free.filter(i => !ends.includes(i)), gameIdx, s.qLen / 2);
     } else {
     const target = {}, w = {};
     // Near-core players get nearly a core share; flex players a smaller one (more than developing, less than the starters).
@@ -638,6 +730,8 @@ const Engine = (() => {
       // with 3 core still on), so every floor rule above stays intact.
       if (s.periods === 2) restInHalves(segs, players, free.filter(i => !fixed[i]), gameIdx, s.qLen / 2);
     }
+
+    ensureBreak(segs, players, free.filter(i => !(s.startStrong && i === gameIdx[0]) && !(s.finishStrong && i === gameIdx[gameIdx.length - 1])), gameIdx, s.coreMode === 'growth');
 
     // 5th quarter: developing players play all of it (shared only if there are more than 5).
     // Open spots go to flex players next (they're still developing, lowest-ranked first), and only then
@@ -1003,7 +1097,7 @@ function field(label, key, options, help){
 const PLAN_HELP = {
   even:'Your top players split their minutes evenly.',
   balanced:'Higher-ranked players play a little more.',
-  win:'Your top players carry the most minutes.',
+  win:'Built to win: your top players carry the minutes, and newer players get one shift each. Everyone still gets a break.',
   growth:'Your most experienced players sit more, so the next leaders run the floor with the newer players. For games where the result matters less.',
 };
 const rng = r => !r ? '–' : (Math.round(r[0] * 10) === Math.round(r[1] * 10) ? mins(r[0]) : mins(r[0]) + '–' + mins(r[1]));
@@ -1026,7 +1120,7 @@ function viewToday(){
     <div class="block-head"><h2>Who's here today?</h2><p class="sub num">${here} of ${R.length} here</p></div>
     ${S.sample ? `<div class="note"><span><b>Sample roster.</b> Put in your real players on the Roster tab.</span><button class="btn small" data-act="tab" data-tab="roster">Edit roster</button></div>` : ''}
     <p class="help">Tap a player to mark them out (hurt, sick, missing).</p>
-    ${short ? `<div class="note"><span><b>Short-handed today.</b> Some players will play most or all of the game.</span></div>` : ''}
+    ${short ? `<div class="note"><span><b>Short-handed today.</b> Some players will play most of the game (everyone still gets a break).</span></div>` : ''}
     <div class="plist">${R.map(row).join('')}</div>
   </section>
 
@@ -1268,10 +1362,11 @@ function coachPanel(){
       <div class="proj">${TIERS.filter(([t]) => pr[t].n).map(([t, label]) => { const x = pr[t];
         return `<div class="${t}-c"><span class="eyebrow">${label} · ${x.n}</span><span class="help">${s.fifth ? 'Total · real game ' + rng(x.g) + (x.f && x.f[1] > 0 ? ' + 5th Q ' + rng(x.f) : '') : 'in the real game'}</span><span class="big num">${rng(s.fifth ? x.t : x.g)} <small>min</small></span></div>`; }).join('')}</div>
     </div>
-    <span class="eyebrow">Floor rules for Even, Lean top and Win now</span>
+    <span class="eyebrow">Floor rules for Even and Lean top (start / finish also apply to Win now)</span>
     ${field('Developing players on the floor', 'devOnFloor', [[1, '1'], [2, '2']], s.devOnFloor === 1 ? 'Always at least 3 core on the floor. With every core player here, flex players only play next to core and near-core players: they take the developing spot for their stretches.' : '3 core + 2 developing. Near-core and flex players only play the real game when a core player is missing.')}
     ${field('Best core players start the game', 'startStrong', [[true, 'Yes'], [false, 'No']])}
     ${field('Best core players finish the game', 'finishStrong', [[true, 'Yes'], [false, 'No']])}
+    <p class="help"><b>Win now</b> gives each developing player one real-game shift and every other spot to core, near-core and flex players. In every plan, nobody plays the whole real game without a break.</p>
     <p class="help"><b>Growth</b> sets these aside: core players get the fewest minutes (never more than 2 on at once), near-core and flex players get the most with a leader on the floor every stretch, and developing players get more than usual.</p>
     <p class="help"><b>Core</b> players make up most of the floor. <b>Near core</b> players are first off the bench: almost core minutes, no 5th quarter. <b>Flex</b> players sub in for core too, with fewer real-game minutes, and play the 5th quarter. <b>Developing</b> players play the whole 5th quarter plus a share of the developing spot.</p>
   </div>`;
