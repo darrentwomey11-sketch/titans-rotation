@@ -134,6 +134,8 @@ h3{margin:0}
 .flabel{font-size:13px;font-weight:600}
 .segc{display:flex;background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px}
 .segc button{flex:1 1 0;min-width:0;min-height:40px;border:none;background:none;border-radius:8px;font-size:13.5px;font-weight:600;color:var(--muted);padding:0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.segc.many{flex-wrap:wrap}
+.segc.many button{flex:1 1 30%}
 .segc button[aria-pressed="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgb(0 0 0 / .12),0 0 0 1px var(--line)}
 .proj{display:flex;flex-direction:column;gap:6px}
 .proj > div{background:var(--surface-2);border-radius:10px;padding:10px 14px;display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"lab big" "help big";align-items:center;column-gap:12px;min-width:0}
@@ -511,7 +513,8 @@ const Engine = (() => {
     const dev = players.filter(p => !isGood(p)).sort(byRank);
     segs.forEach((g, i) => { if (!isLocked(g, i)) g.lineup = []; });
 
-    let d = Math.min(s.devOnFloor, dev.length);
+    // Even and Lean top: one developing player on the floor (3 core plus a near-core / flex spot around her).
+    let d = Math.min(1, dev.length);
     const c = Math.min(5 - d, core.length);
     d = Math.min(5 - c, dev.length);
 
@@ -633,6 +636,18 @@ const Engine = (() => {
       });
       if (s.periods === 2) restInHalves(segs, players, free.filter(i => !ends.includes(i)), gameIdx, s.qLen / 2);
     } else {
+    // Mixed: in about half of the middle stretches a second developing player takes the 4th spot (3 core + 2 developing).
+    // The first and last stretch and the rest stay 4 + 1, so near-core and flex players still get their turns there.
+    const two = new Set();
+    const mid = gameIdx.slice(1, -1);
+    if (s.coreMode === 'mixed' && mid.length){
+      const n = Math.round(mid.length / 2);
+      mid.forEach((i, j) => { if (Math.floor((j + 1) * n / mid.length + 0.5) > Math.floor(j * n / mid.length + 0.5)) two.add(i); });
+    }
+    const dAt = {}, cAt = {};
+    free.forEach(i => { const cc = Math.min(5 - Math.min(two.has(i) ? 2 : d, dev.length), core.length); cAt[i] = cc; dAt[i] = Math.min(5 - cc, dev.length); });
+    const cPool = free.reduce((a, i) => a + cAt[i] * segs[i].len, 0);
+    const dPool = free.reduce((a, i) => a + dAt[i] * segs[i].len, 0);
     const target = {}, w = {};
     // Near-core players get nearly a core share; flex players a smaller one (more than developing, less than the starters).
     const MULT = {core:1, near:NEAR_W, flex:0.6};
@@ -641,15 +656,15 @@ const Engine = (() => {
     // When there is someone to rotate in, every core player gets at least one rest stretch.
     const restLen = gameIdx.length ? Math.max(...gameIdx.map(i => segs[i].len)) : 0;
     const coreCap = core.length > c ? Math.max(0, totalGame - restLen) : totalGame;
-    waterfill(core, c * freeMin + core.reduce((a, p) => a + got[p.id], 0), w, coreCap, target);
+    waterfill(core, cPool + core.reduce((a, p) => a + got[p.id], 0), w, coreCap, target);
     // With every core player here, a flex player (Ava) only plays next to core and near-core players: she takes the
     // developing player's spot for her stretches instead of sitting beside one. Her minutes stay the same; core and
     // near-core share all the other spots, and developing players share what's left of theirs.
     const isCore = p => p.tier === 'core';
-    const flexSep = s.devOnFloor === 1 && d === 1 && core.filter(isCore).length >= 5 && core.some(isFlex);
+    const flexSep = d === 1 && core.filter(isCore).length >= 5 && core.some(isFlex);
     const flexers = flexSep ? core.filter(isFlex) : [];
     const goodSlots = core.filter(p => !flexers.includes(p));
-    if (flexSep) waterfill(goodSlots, c * freeMin + goodSlots.reduce((a, p) => a + got[p.id], 0), w, coreCap, target);
+    if (flexSep) waterfill(goodSlots, cPool + goodSlots.reduce((a, p) => a + got[p.id], 0), w, coreCap, target);
     const flexNeed = flexers.reduce((a, p) => a + Math.max(0, target[p.id] - got[p.id]), 0);
     // Developing players are evened out on total minutes, so once the whole 5th quarter has been played it counts too.
     // While it's still being planned (or partly edited), the 5th quarter does the evening out itself.
@@ -658,7 +673,7 @@ const Engine = (() => {
     const fifthDone = segs.every((g, i) => g.kind !== 'fifth' || i < lockedUntil);
     if (fifthDone) segs.forEach((g, i) => { if (g.kind === 'fifth') g.lineup.forEach(id => { if (dev.some(p => p.id === id)) base[id] += g.len; }); });
     const maxBase = Math.max(0, ...Object.values(base));
-    waterfill(dev, d * freeMin - flexNeed + dev.reduce((a, p) => a + got[p.id] + base[p.id], 0), w, totalGame + maxBase, target);
+    waterfill(dev, dPool - flexNeed + dev.reduce((a, p) => a + got[p.id] + base[p.id], 0), w, totalGame + maxBase, target);
 
     // Best core players open and close the game when asked to.
     const fixed = {};
@@ -695,15 +710,15 @@ const Engine = (() => {
           const drop = sel.filter(p => !want(p)).slice(-add.length);
           sel = sel.filter(p => !drop.includes(p)).concat(add);
         };
-        const short = minCore - sel.filter(isCore).length;
+        const short = Math.min(minCore, k) - sel.filter(isCore).length;
         if (short > 0) swap(isCore, short);
         // Near-core and flex players share only the spot(s) above the 3 core, so don't let it go to a core player
         // when they still need every one of those spots left to reach their minutes.
-        const swing = k - minCore, len = segs[i].len;
+        const swing = k - Math.min(minCore, k), len = segs[i].len;
         if (swing > 0){
           const others = group.filter(p => !isCore(p));
           const need = others.reduce((a, p) => a + Math.max(0, target[p.id] - got[p.id]), 0);
-          const later = free.filter(j => j > i && !fixed[j]).reduce((a, j) => a + segs[j].len, 0) * swing;
+          const later = free.filter(j => j > i && !fixed[j]).reduce((a, j) => a + segs[j].len * Math.max(0, cAt[j] - minCore), 0);
           const must = Math.min(swing, others.length, Math.max(0, Math.ceil((need - later) / len - 0.01)));
           const has = sel.filter(p => !isCore(p)).length;
           if (has < must) swap(p => !isCore(p), must - has);
@@ -712,14 +727,16 @@ const Engine = (() => {
       return sel.map(p => p.id);
     };
 
-    // The flex player's turns in the developing spot are spread evenly through the game.
-    const fk = flexers.length && free.length ? Math.round(flexNeed / (freeMin / free.length)) : 0;
-    const flexTurn = j => fk > 0 && Math.floor((j + 1) * fk / free.length + 0.5) > Math.floor(j * fk / free.length + 0.5);
-    free.forEach((i, j) => {
+    // The flex player's turns in the developing spot are spread evenly through the game (only in 4 + 1 stretches, so she
+    // never shares the floor with a developing player).
+    const one = free.filter(i => dAt[i] === 1);
+    const fk = flexers.length && one.length ? Math.min(one.length, Math.round(flexNeed / (freeMin / free.length))) : 0;
+    const flexTurn = i => { const j = one.indexOf(i); return j >= 0 && fk > 0 && Math.floor((j + 1) * fk / one.length + 0.5) > Math.floor(j * fk / one.length + 0.5); };
+    free.forEach(i => {
       const g = segs[i];
       let cIds = fixed[i];
-      if (!cIds){ cIds = pick(goodSlots, c, i, false); cIds.forEach(id => got[id] += g.len); }
-      const dIds = flexTurn(j) ? pick(flexers, 1, i, true) : pick(dev, d, i, true);
+      if (!cIds){ cIds = pick(goodSlots, cAt[i], i, false); cIds.forEach(id => got[id] += g.len); }
+      const dIds = flexTurn(i) ? pick(flexers, 1, i, true) : pick(dev, dAt[i], i, true);
       dIds.forEach(id => got[id] += g.len);
       g.lineup = [...cIds, ...dIds];
     });
@@ -785,7 +802,7 @@ const Engine = (() => {
 
 <script>
 const KEY = 'titans-rotation-v1';
-const DEFAULT_SETTINGS = {periods:4, qLen:6, subsPerQ:2, fifth:true, fifthLen:7, fifthSubs:1, devOnFloor:1, coreMode:'balanced', startStrong:true, finishStrong:true, suggest:true, closeWithin:6, bigLead:15};
+const DEFAULT_SETTINGS = {periods:4, qLen:6, subsPerQ:2, fifth:true, fifthLen:7, fifthSubs:1, coreMode:'balanced', startStrong:true, finishStrong:true, suggest:true, closeWithin:6, bigLead:15};
 const uid = () => 'p' + Math.random().toString(36).slice(2, 9);
 const TEAM_ROSTER = [
   ['Ellie',   'core', 'Strong ball handler, drives to the hoop'],
@@ -834,6 +851,8 @@ if (!S.v5){
 // v6: Scarlet gets a little extra time (coach-only flag).
 if (!S.v6){ const sc = S.roster.find(p => p.id === 'pscarlet'); if (sc) sc.plus = true; S.v6 = 1; }
 S.settings = {...DEFAULT_SETTINGS, ...(S.settings || {})};
+// The old "developing players on the floor" setting is gone: the plan decides (Mixed plays two for about half the game).
+delete S.settings.devOnFloor;
 S.here = S.here || {};
 S.history = S.history || [];
 S.tab = S.tab || 'today';
@@ -916,11 +935,11 @@ const planAvail = () => S.plan.present.filter(id => !S.plan.out.includes(id));
 const planPromoted = () => S.plan ? promoted(planAvail(), S.plan.s.coreMode) : [];
 // Level as the rotation uses it right now (a near-core player standing in for a core player counts as core).
 const tierId = id => { const p = byId(id); if (!p) return ''; return planPromoted().includes(id) ? 'core' : tierOf(p); };
-// Every core player is here (and playing 1 developing player): then flex players never share the floor with a developing player.
+// Every core player is here: then flex players never share the floor with a developing player.
 function flexApart(){
   const P = S.plan;
   if (P.s.coreMode === 'growth') return false;
-  return P.s.devOnFloor === 1 && P.present.filter(id => !P.out.includes(id) && tierId(id) === 'core').length >= 5;
+  return P.present.filter(id => !P.out.includes(id) && tierId(id) === 'core').length >= 5;
 }
 // What's wrong with a real-game stretch, if anything (only happens from a hand edit): fewer than 3 core while more
 // are available, or a flex player beside a developing player while every core player is here.
@@ -1089,7 +1108,7 @@ function projection(){
 function field(label, key, options, help){
   const cur = S.settings[key];
   return `<div class="field">${label ? `<span class="flabel">${label}</span>` : ''}
-    <div class="segc" role="group" aria-label="${esc(label)}">${options.map(([v, t]) =>
+    <div class="segc${options.length > 4 ? ' many' : ''}" role="group" aria-label="${esc(label)}">${options.map(([v, t]) =>
       `<button data-act="set" data-key="${key}" data-val="${esc(JSON.stringify(v))}" aria-pressed="${cur === v}">${t}</button>`).join('')}</div>
     ${help ? `<p class="help">${help}</p>` : ''}</div>`;
 }
@@ -1098,6 +1117,7 @@ const PLAN_HELP = {
   even:'Your top players split their minutes evenly.',
   balanced:'Higher-ranked players play a little more.',
   win:'Built to win: your top players carry the minutes, and newer players get one shift each. Everyone still gets a break.',
+  mixed:'Newer players get more time: for about half the game two of them share the floor with three of your top players.',
   growth:'Your most experienced players sit more, so the next leaders run the floor with the newer players. For games where the result matters less.',
 };
 const rng = r => !r ? '–' : (Math.round(r[0] * 10) === Math.round(r[1] * 10) ? mins(r[0]) : mins(r[0]) + '–' + mins(r[1]));
@@ -1108,7 +1128,7 @@ function viewToday(){
   // Short-handed checks (levels stay hidden; the warning doesn't say who).
   const hk = R.filter(p => isHere(p.id) && tierOf(p) === 'core').length;
   const hc = R.filter(p => isHere(p.id) && tierOf(p) !== 'dev').length;
-  const short = s.coreMode !== 'growth' && ((hc > 0 && hc <= 5 - s.devOnFloor) || (hk > 0 && hk <= 3 && hc > 5 - s.devOnFloor));
+  const short = s.coreMode !== 'growth' && ((hc > 0 && hc <= 4) || (hk > 0 && hk <= 3 && hc > 4));
   const row = (p, n) => `<button class="prow ${isHere(p.id) ? '' : 'is-out'}" data-act="toggleHere" data-id="${p.id}" aria-pressed="${isHere(p.id)}">
       <span class="rk">${n + 1}</span><span class="nm">${nameHTML(p.id)}</span><span></span><span class="st">${isHere(p.id) ? 'Here' : 'Out'}</span></button>`;
   const pr = projection();
@@ -1127,7 +1147,7 @@ function viewToday(){
   <section class="block">
     <h2>Game plan</h2>
     <div class="card fields">
-      ${field('', 'coreMode', [['even', 'Even'], ['balanced', 'Lean top'], ['win', 'Win now'], ['growth', 'Growth']], PLAN_HELP[s.coreMode])}
+      ${field('', 'coreMode', [['even', 'Even'], ['balanced', 'Lean top'], ['win', 'Win now'], ['mixed', 'Mixed'], ['growth', 'Growth']], PLAN_HELP[s.coreMode])}
       <div class="proj"><div><span class="eyebrow">Expected minutes · ${pr.all.n} players</span><span class="help">${s.fifth ? 'Total with the 5th quarter. Real game: ' + rng(pr.all.g) + ' min' : 'in the real game'}</span><span class="big num">${rng(s.fifth ? pr.all.t : pr.all.g)} <small>min</small></span></div></div>
       ${pr.zero ? `<div class="note"><span><b>${pr.zero} player${pr.zero > 1 ? 's' : ''} won't get into the real game</b> with these settings. Try shorter shifts or a different plan.</span></div>` : ''}
     </div>
@@ -1344,7 +1364,7 @@ function coachPanel(){
   const R = ranked(), s = S.settings, pr = projection();
   const up = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg>';
   const dn = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
-  const planName = {even:'Even', balanced:'Lean top', win:'Win now', growth:'Growth'}[s.coreMode] || 'Lean top';
+  const planName = {even:'Even', balanced:'Lean top', win:'Win now', mixed:'Mixed', growth:'Growth'}[s.coreMode] || 'Lean top';
   return `<div class="card fields coach">
     <div class="block-head"><h3 class="coach-h">Coach only</h3><button class="btn small" data-act="coach">Hide</button></div>
     <p class="help">Levels, ranking and notes never show on the game screens. This panel closes when you leave the Roster tab.</p>
@@ -1362,8 +1382,8 @@ function coachPanel(){
       <div class="proj">${TIERS.filter(([t]) => pr[t].n).map(([t, label]) => { const x = pr[t];
         return `<div class="${t}-c"><span class="eyebrow">${label} · ${x.n}</span><span class="help">${s.fifth ? 'Total · real game ' + rng(x.g) + (x.f && x.f[1] > 0 ? ' + 5th Q ' + rng(x.f) : '') : 'in the real game'}</span><span class="big num">${rng(s.fifth ? x.t : x.g)} <small>min</small></span></div>`; }).join('')}</div>
     </div>
-    <span class="eyebrow">Floor rules for Even and Lean top (start / finish also apply to Win now)</span>
-    ${field('Developing players on the floor', 'devOnFloor', [[1, '1'], [2, '2']], s.devOnFloor === 1 ? 'Always at least 3 core on the floor. With every core player here, flex players only play next to core and near-core players: they take the developing spot for their stretches.' : '3 core + 2 developing. Near-core and flex players only play the real game when a core player is missing.')}
+    <span class="eyebrow">Floor rules for Even, Lean top and Mixed (start / finish also apply to Win now)</span>
+    <p class="help">Always at least 3 core and 1 developing player on the floor. With every core player here, flex players only play next to core and near-core players: they take the developing spot for their stretches. <b>Mixed</b> plays 3 core + 2 developing for about half the middle stretches (never the first or last); near-core and flex players play the other stretches.</p>
     ${field('Best core players start the game', 'startStrong', [[true, 'Yes'], [false, 'No']])}
     ${field('Best core players finish the game', 'finishStrong', [[true, 'Yes'], [false, 'No']])}
     <p class="help"><b>Win now</b> gives each developing player one real-game shift and every other spot to core, near-core and flex players. In every plan, nobody plays the whole real game without a break.</p>
