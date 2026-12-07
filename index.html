@@ -12,6 +12,16 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Titans">
+<script>
+// The assistant coach's board link (#board=…): Add to Home Screen should save this exact link, not the head coach's
+// app. The manifest's start_url ("./") would send the icon to the full app, so the board page has no manifest and an
+// iPhone saves the page as it is. Its own name keeps it apart from the head coach's icon.
+if (/^#board=/.test(location.hash)){
+  document.querySelector('link[rel="manifest"]').remove();
+  document.querySelector('meta[name="apple-mobile-web-app-title"]').content = 'Titans Live';
+  document.title = 'Titans Live';
+}
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,800&family=Inter:wght@400;500;600;700&display=swap">
@@ -166,6 +176,12 @@ h3{margin:0}
 .live-nav{display:grid;grid-template-columns:1fr 2fr;gap:8px}
 .live-nav .btn{min-height:52px;background:rgb(255 255 255 / .1);border-color:rgb(255 255 255 / .18);color:var(--head-ink)}
 .live-nav .btn.go{background:#ffffff;color:#13203a;border-color:#ffffff;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:19px;font-weight:700}
+.share-card{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.share-card .help{margin:4px 0 0}
+body.ac{padding-bottom:env(safe-area-inset-bottom,0px)}
+body.ac .tabs{display:none}
+.ac-head{margin:0 0 10px}
+.ac-tip{margin-top:14px}
 .outlist{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px;color:var(--head-muted)}
 .outlist button{background:rgb(255 120 120 / .16);border:1px solid rgb(255 140 140 / .35);color:#ffd0d0;border-radius:999px;padding:5px 10px;font-size:12.5px;font-weight:600}
 .live-exit{align-self:flex-start;background:none;border:none;color:var(--head-muted);font-size:12.5px;text-decoration:underline;padding:4px 0}
@@ -385,9 +401,135 @@ const Engine = (() => {
   }
 
   const NEAR_W = 0.85;
-  // Coach-only "extra time" flag: a slightly bigger share of her group's minutes (about one more stretch a game).
-  const PLUS_W = 1.3;
-  const plusW = p => p.plus ? PLUS_W : 1;
+  // Coach-only "+ time" flag: first in line for the odd stretch. The game is planned as if nobody had the flag, so
+  // everyone's minutes come out exactly as they would without it. Then, if a teammate of the same level ended up a
+  // stretch ahead of a + time player, the two trade one stretch: she gets the odd stretch, the teammate gets her old
+  // total, and nobody else changes. When her group's minutes split evenly she plays the same as everyone else.
+  // (It used to be a 1.3x weight, which with long stretches meant double the minutes of the others.)
+  // Halves only: the run limit (nobody on for more than half a half in a row) can leave a level's minutes uneven in a
+  // way no single swap or trade fixes, because evening it out means reshuffling several stretches at once. This
+  // re-deals who in the level fills that level's spots, half by half. Every way of filling them that keeps the run
+  // limit is tried (ways that leave everyone with the same minutes and the same run so far are merged, which keeps it
+  // fast), then the halves are paired for the most even totals, higher-ranked players ahead on ties. Spots of other
+  // levels and stretches that can't change (already played, best five at the start / finish) stay as they are, so
+  // every floor rule holds. Only used when the level is more than a stretch apart, and only kept if it's more even.
+  function evenLevel(segs, group, editable, gameIdx, maxRun){
+    const n = group.length;
+    if (n < 2 || !gameIdx.length) return;
+    const pos = {};
+    group.forEach((p, k) => pos[p.id] = k);
+    const len = segs[gameIdx[0]].len;
+    if (gameIdx.some(i => Math.abs(segs[i].len - len) > 1e-6)) return;
+    const runMax = Math.round(maxRun / len + 1e-9);
+    const count = () => { const c = new Array(n).fill(0); gameIdx.forEach(i => segs[i].lineup.forEach(id => { if (id in pos) c[pos[id]]++; })); return c; };
+    const gap = c => Math.max(...c) - Math.min(...c);
+    const now = count();
+    if (gap(now) <= 1) return;
+    // Every way to pick k of the n players, as index lists.
+    const picks = {};
+    const choose = k => picks[k] || (picks[k] = (function go(start, left){
+      if (!left) return [[]];
+      const out = [];
+      for (let x = start; x <= n - left; x++) go(x + 1, left - 1).forEach(r => out.push([x, ...r]));
+      return out;
+    })(0, k));
+    const halves = [];
+    gameIdx.forEach(i => { const h = halves.find(x => x.q === segs[i].q); if (h) h.list.push(i); else halves.push({q:segs[i].q, list:[i]}); });
+    const ends = [];
+    for (const h of halves){
+      let states = new Map([['', {runs:new Array(n).fill(0), cnt:new Array(n).fill(0), back:null, pick:null}]]);
+      for (const i of h.list){
+        const mine = segs[i].lineup.filter(id => id in pos).map(id => pos[id]);
+        const opts = editable.includes(i) ? choose(mine.length) : [mine];
+        const next = new Map();
+        for (const st of states.values()) for (const pk of opts){
+          const runs = st.runs.map(r => 0), cnt = st.cnt.slice();
+          let ok = true;
+          for (const x of pk){ runs[x] = st.runs[x] + 1; cnt[x]++; if (runs[x] > runMax){ ok = false; break; } }
+          if (!ok) continue;
+          const key = runs.join('') + '|' + cnt.join(',');
+          if (!next.has(key)) next.set(key, {runs, cnt, back:st, pick:pk});
+        }
+        states = next;
+        if (states.size > 200000) return;
+      }
+      const fin = new Map();
+      for (const st of states.values()){ const key = st.cnt.join(','); if (!fin.has(key)) fin.set(key, st); }
+      if (!fin.size) return;
+      ends.push([...fin.values()]);
+    }
+    // Pair the halves: most even totals, then higher-ranked players (lower index) with at least as many.
+    let combos = new Map([['', {cnt:new Array(n).fill(0), parts:[]}]]);
+    for (const list of ends){
+      const next = new Map();
+      for (const c of combos.values()) for (const st of list){
+        const cnt = c.cnt.map((v, x) => v + st.cnt[x]), key = cnt.join(',');
+        if (!next.has(key)) next.set(key, {cnt, parts:[...c.parts, st]});
+      }
+      combos = next;
+    }
+    const rankPen = c => { let r = 0; for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) if (c[b] > c[a]) r += c[b] - c[a]; return r; };
+    let best = null;
+    for (const c of combos.values()){
+      if (!best || gap(c.cnt) < gap(best.cnt) || (gap(c.cnt) === gap(best.cnt) && rankPen(c.cnt) < rankPen(best.cnt))) best = c;
+    }
+    if (!best || gap(best.cnt) >= gap(now)) return;
+    best.parts.forEach((st, hIdx) => {
+      const list = halves[hIdx].list;
+      for (let j = list.length - 1; j >= 0; j--, st = st.back){
+        const i = list[j], g = segs[i];
+        const keep = g.lineup.filter(id => !(id in pos));
+        g.lineup = [...keep, ...st.pick.map(x => group[x].id)];
+      }
+    });
+  }
+
+  function giveOddStretch(segs, players, plusIds, free, gameIdx, s){
+    if (!plusIds.length || gameIdx.length < 2) return;
+    const LV = {core:0, near:1, flex:2};
+    const lv = p => LV[p.tier] ?? 3;
+    const byId = {};
+    players.forEach(p => byId[p.id] = p);
+    const maxRun = s.periods === 2 ? s.qLen / 2 : s.qLen;
+    const played = id => gameIdx.reduce((a, i) => a + (segs[i].lineup.includes(id) ? segs[i].len : 0), 0);
+    const runOk = id => {
+      let run = 0, q = null;
+      for (const i of gameIdx){
+        const h = segs[i];
+        if (h.q !== q){ run = 0; q = h.q; }
+        if (h.lineup.includes(id)){ run += h.len; if (run > maxRun + 0.01) return false; } else run = 0;
+      }
+      return true;
+    };
+    const ends = [s.startStrong ? gameIdx[0] : -1, s.finishStrong ? gameIdx[gameIdx.length - 1] : -1];
+    for (const pid of plusIds){
+      const me = byId[pid];
+      if (!me) continue;
+      const mine = played(pid);
+      // Teammates of her level who played more, most minutes first.
+      const mates = players.filter(p => p.id !== pid && !plusIds.includes(p.id) && p.tier === me.tier)
+        .map(p => ({p, m:played(p.id)})).filter(x => x.m > mine + 0.01).sort((a, b) => (b.m - a.m) || (b.p.rank - a.p.rank));
+      // The best five keep the opening and closing stretches; developing players aren't part of them.
+      const cand = free.filter(i => lv(me) === 3 || !ends.includes(i));
+      const near = (i, id) => [gameIdx.indexOf(i) - 1, gameIdx.indexOf(i) + 1].filter(j => gameIdx[j] !== undefined && segs[gameIdx[j]].lineup.includes(id)).length;
+      let done = false;
+      for (const {p:mate, m} of mates){
+        // Only a trade that leaves her no higher than the teammate was, and the teammate no lower than she was.
+        const opts = cand.filter(i => segs[i].lineup.includes(mate.id) && !segs[i].lineup.includes(pid)
+          && m - segs[i].len >= mine - 0.01 && m - segs[i].len > 0.01).sort((a, b) => (near(a, pid) - near(b, pid)) || (a - b));
+        for (const i of opts){
+          const a = segs[i].lineup;
+          segs[i].lineup = a.map(v => v === mate.id ? pid : v);
+          const whole = gameIdx.every(j => segs[j].lineup.includes(pid));
+          // A core / near-core / flex teammate stays at or above every lower level.
+          const under = lv(mate) < 3 && players.some(o => lv(o) > lv(mate) && played(o.id) > played(mate.id) + 0.01);
+          if (!whole && !under && runOk(pid)){ done = true; break; }
+          segs[i].lineup = a;
+        }
+        if (done) break;
+      }
+    }
+  }
   function coreWeight(mode, r, n){
     if (n <= 1) return 1;
     const t = r / (n - 1);
@@ -492,6 +634,140 @@ const Engine = (() => {
     }
   }
 
+  // Last safety net, run after every plan: if the plan broke a rule (it can with few stretches, missing players or a
+  // mid-game re-plan), repair it with small changes to the stretches still to play. Worst problems are fixed first:
+  // nobody without real-game minutes, nobody playing the whole game, at least 3 core on the floor (Growth: at most 2
+  // core and a leader on), nobody past the run limit in halves, flex players apart from developing players, a lower
+  // level never out-playing a higher one, and even minutes inside a level.
+  // A plan that breaks nothing is left exactly as it is.
+  function repair(segs, players, editable, gameIdx, s){
+    if (!editable.length || players.length <= 5) return;
+    const growth = s.coreMode === 'growth';
+    const LV = {core:0, near:1, flex:2};
+    const lv = p => LV[p.tier] ?? 3;
+    const byId = {};
+    players.forEach(p => byId[p.id] = p);
+    const ids = players.map(p => p.id);
+    const coreHere = players.filter(p => p.tier === 'core').length;
+    const leaders = players.filter(p => p.tier === 'near' || p.tier === 'flex').length;
+    const shift = Math.max(...gameIdx.map(i => segs[i].len));
+    const maxRun = s.periods === 2 ? s.qLen / 2 : s.qLen;
+    const evenCore = s.coreMode === 'even' || s.coreMode === 'mixed';
+    // Scored often, so it works on plain arrays: index players once, then one pass per stretch.
+    const nP = ids.length, idx = {};
+    ids.forEach((id, k) => idx[id] = k);
+    const lvA = players.map(lv), coreA = players.map(p => p.tier === 'core');
+    const totalGame = gameIdx.reduce((a, i) => a + segs[i].len, 0);
+    const g = new Float64Array(nP), run = new Float64Array(nP), mark = new Uint8Array(nP);
+    const devs = [], cores = [];
+    players.forEach((p, k) => { if (lvA[k] === 3) devs.push(k); else if (coreA[k]) cores.push(k); });
+    // rank: while repairing, also prefer the higher-ranked player of a level to keep the bigger share (tiny weight).
+    const rankA = players.map(p => p.rank);
+    const penalty = (rank = true) => {
+      g.fill(0); run.fill(0);
+      let pen = 0, q = null;
+      for (const i of gameIdx){
+        const h = segs[i];
+        if (h.q !== q){ run.fill(0); q = h.q; }
+        let nc = 0, flex = false, dev = false, lead = false;
+        mark.fill(0);
+        for (const id of h.lineup){
+          const k = idx[id];
+          if (k === undefined) continue;
+          mark[k] = 1; g[k] += h.len;
+          if (coreA[k]) nc++;
+          if (lvA[k] === 2){ flex = true; lead = true; } else if (lvA[k] === 1) lead = true; else if (lvA[k] === 3) dev = true;
+        }
+        if (s.periods === 2){
+          for (let k = 0; k < nP; k++){
+            if (mark[k]){ run[k] += h.len; if (run[k] > maxRun + 0.01) pen += 1e4; } else run[k] = 0;
+          }
+        }
+        if (growth){
+          if (nc > 2) pen += 1e5 * (nc - 2);
+          if (leaders && !lead) pen += 1e4;
+        } else {
+          if (nc < Math.min(3, coreHere)) pen += 1e5 * (Math.min(3, coreHere) - nc);
+          if (coreHere >= 5 && flex && dev) pen += 1e3;
+        }
+      }
+      for (let k = 0; k < nP; k++){
+        if (g[k] < 0.01) pen += 1e7;
+        if (g[k] > totalGame - 0.01) pen += 1e6;
+      }
+      for (let a = 0; a < nP; a++) for (let b = 0; b < nP; b++){
+        if (growth ? !(lvA[a] === 1 && lvA[b] === 2) : lvA[b] <= lvA[a]) continue;
+        const d = g[b] - g[a] - 0.01;
+        if (d > 0) pen += 100 * d;
+      }
+      const spread = grp => {
+        if (grp.length < 2) return 0;
+        let lo = Infinity, hi = -Infinity;
+        for (const k of grp){ if (g[k] < lo) lo = g[k]; if (g[k] > hi) hi = g[k]; }
+        return Math.max(0, hi - lo - shift - 0.01);
+      };
+      if (!growth){
+        pen += 10 * spread(devs);
+        if (evenCore) pen += 10 * spread(cores);
+      }
+      if (rank && !growth) for (let a = 0; a < nP; a++) for (let b = 0; b < nP; b++){
+        if (lvA[a] !== lvA[b] || rankA[a] >= rankA[b]) continue;
+        if (g[b] > g[a] + 0.01) pen += 0.5 * (g[b] - g[a]);
+      }
+      return pen;
+    };
+    if (penalty(false) <= 0.001) return;
+    let best = penalty();
+    for (let pass = 0; pass < 60 && best > 0.001; pass++){
+      let improved = false;
+      // Bring a bench player on for someone (totals change).
+      outer: for (const i of editable) for (const x of segs[i].lineup.slice()) for (const y of ids){
+        if (segs[i].lineup.includes(y)) continue;
+        const a = segs[i].lineup;
+        segs[i].lineup = a.map(v => v === x ? y : v);
+        const sc = penalty();
+        if (sc < best - 0.001){ best = sc; improved = true; break outer; }
+        segs[i].lineup = a;
+      }
+      if (improved) continue;
+      // Trade two players' stretches (totals stay the same).
+      outer2: for (const i of editable) for (const x of segs[i].lineup.slice()) for (const k of editable){
+        if (k === i || segs[k].lineup.includes(x)) continue;
+        for (const y of segs[k].lineup.slice()){
+          if (segs[i].lineup.includes(y)) continue;
+          const a = segs[i].lineup, b = segs[k].lineup;
+          segs[i].lineup = a.map(v => v === x ? y : v); segs[k].lineup = b.map(v => v === y ? x : v);
+          const sc = penalty();
+          if (sc < best - 0.001){ best = sc; improved = true; break outer2; }
+          segs[i].lineup = a; segs[k].lineup = b;
+        }
+      }
+      if (!improved) break;
+    }
+    // Still stuck: a short search that may step through slightly worse plans to reach a better one. Fixed seed, so
+    // the same game always gets the same plan. Only kept if it ends up better.
+    if (penalty(false) > 0.001){
+      let seed = 12345;
+      const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const keep = segs.map(g => g.lineup.slice());
+      let cur = best, bestL = null;
+      const N = 3000;
+      for (let it = 0; it < N; it++){
+        const T = Math.max(0.05, 200 * (1 - it / N));
+        const i = editable[Math.floor(rnd() * editable.length)], a = segs[i].lineup;
+        const x = a[Math.floor(rnd() * a.length)];
+        const bench = ids.filter(y => !a.includes(y));
+        if (!bench.length) continue;
+        const y = bench[Math.floor(rnd() * bench.length)];
+        segs[i].lineup = a.map(v => v === x ? y : v);
+        const sc = penalty();
+        if (sc <= cur || rnd() < Math.exp((cur - sc) / T)){ cur = sc; if (sc < best - 0.001){ best = sc; bestL = segs.map(g => g.lineup.slice()); } }
+        else segs[i].lineup = a;
+      }
+      (bestL || keep).forEach((l, i) => segs[i].lineup = l);
+    }
+  }
+
   /*
    segs: from makeSegments (lineups of locked segments are kept)
    players: [{id, tier:'core'|'dev', rank}] who can still play
@@ -501,6 +777,9 @@ const Engine = (() => {
   function allocate(segs, players, s, opts = {}){
     // opts.promote: near-core players standing in for a missing core player. They plan exactly like core.
     if (opts.promote && opts.promote.length) players = players.map(p => opts.promote.includes(p.id) ? {...p, tier:'core'} : p);
+    // + time is applied once the plan is done (giveOddStretch), so the plan itself ignores it.
+    const plusIds = players.filter(p => p.plus).map(p => p.id);
+    players = players.map(p => p.plus ? {...p, plus:false} : p);
     const lockedUntil = opts.lockedUntil || 0;
     const season = opts.season || {};
     const isLocked = (g, i) => i < lockedUntil || g.locked;
@@ -530,13 +809,13 @@ const Engine = (() => {
       // Growth games: core players sit more so the near-core and flex players (the next leaders) run the floor with the
       // developing players. Everyone shares one pool of minutes by weight: at most 2 core on at once, and a leader on the
       // floor every stretch when one is here. The usual rules (3 core minimum, flex kept apart from developing) are off.
-      // Stella (near core) still finishes at or above Ava (flex).
+      // Near-core players still finish at or above flex players.
       const GW = {core:0.7, near:1.6, flex:1.3, dev:1};
       const wOf = p => GW[p.tier] ?? 1;
       const all = players.slice().sort(byRank);
       const k = Math.min(5, all.length);
       const tgt = {}, wg = {};
-      all.forEach(p => wg[p.id] = wOf(p) * plusW(p));
+      all.forEach(p => wg[p.id] = wOf(p));
       waterfill(all, k * freeMin + all.reduce((a, p) => a + got[p.id], 0), wg, totalGame, tgt);
       // Alternate strongest and newest so the fives mix.
       const mix = {};
@@ -592,7 +871,7 @@ const Engine = (() => {
       if (s.finishStrong && free.includes(last) && last !== first) ends.push(last);
       // Developing players still owed their shift (a mid-game re-plan keeps shifts already played).
       const owed = dev.filter(p => got[p.id] < 0.01)
-        .sort((a, b) => ((season[a.id] ?? 0) - (season[b.id] ?? 0)) || (plusW(b) - plusW(a)) || a.rank - b.rank);
+        .sort((a, b) => ((season[a.id] ?? 0) - (season[b.id] ?? 0)) || a.rank - b.rank);
       let cand = free.filter(i => !ends.includes(i));
       if (!cand.length) cand = free.slice();
       const devAt = {};
@@ -601,7 +880,7 @@ const Engine = (() => {
       const kAt = i => Math.max(0, Math.min(5 - devAt[i].length, good.length));
       const W = {core:1, near:NEAR_W, flex:0.6};
       const tg = {}, wv = {};
-      good.forEach((p, r) => wv[p.id] = coreWeight('win', r, good.length) * (W[p.tier] ?? 1) * plusW(p));
+      good.forEach((p, r) => wv[p.id] = coreWeight('win', r, good.length) * (W[p.tier] ?? 1));
       const restLen = Math.max(...gameIdx.map(i => segs[i].len));
       const cap = good.length > 5 ? Math.max(0, totalGame - restLen) : totalGame;
       waterfill(good, free.reduce((a, i) => a + kAt(i) * segs[i].len, 0) + good.reduce((a, p) => a + got[p.id], 0), wv, cap, tg);
@@ -651,13 +930,13 @@ const Engine = (() => {
     const target = {}, w = {};
     // Near-core players get nearly a core share; flex players a smaller one (more than developing, less than the starters).
     const MULT = {core:1, near:NEAR_W, flex:0.6};
-    core.forEach((p, r) => w[p.id] = coreWeight(s.coreMode, r, core.length) * MULT[p.tier] * plusW(p));
-    dev.forEach(p => w[p.id] = plusW(p));
+    core.forEach((p, r) => w[p.id] = coreWeight(s.coreMode, r, core.length) * MULT[p.tier]);
+    dev.forEach(p => w[p.id] = 1);
     // When there is someone to rotate in, every core player gets at least one rest stretch.
     const restLen = gameIdx.length ? Math.max(...gameIdx.map(i => segs[i].len)) : 0;
     const coreCap = core.length > c ? Math.max(0, totalGame - restLen) : totalGame;
     waterfill(core, cPool + core.reduce((a, p) => a + got[p.id], 0), w, coreCap, target);
-    // With every core player here, a flex player (Ava) only plays next to core and near-core players: she takes the
+    // With every core player here, a flex player only plays next to core and near-core players: she takes the
     // developing player's spot for her stretches instead of sitting beside one. Her minutes stay the same; core and
     // near-core share all the other spots, and developing players share what's left of theirs.
     const isCore = p => p.tier === 'core';
@@ -748,7 +1027,17 @@ const Engine = (() => {
       if (s.periods === 2) restInHalves(segs, players, free.filter(i => !fixed[i]), gameIdx, s.qLen / 2);
     }
 
-    ensureBreak(segs, players, free.filter(i => !(s.startStrong && i === gameIdx[0]) && !(s.finishStrong && i === gameIdx[gameIdx.length - 1])), gameIdx, s.coreMode === 'growth');
+    const editable = free.filter(i => !(s.startStrong && i === gameIdx[0]) && !(s.finishStrong && i === gameIdx[gameIdx.length - 1]));
+    ensureBreak(segs, players, editable, gameIdx, s.coreMode === 'growth');
+    repair(segs, players, editable, gameIdx, s);
+    if (s.periods === 2 && s.coreMode !== 'growth'){
+      if (s.coreMode === 'even' || s.coreMode === 'mixed') evenLevel(segs, players.filter(p => p.tier === 'core'), editable, gameIdx, s.qLen / 2);
+      evenLevel(segs, players.filter(p => !['core', 'near', 'flex'].includes(p.tier)), editable, gameIdx, s.qLen / 2);
+    }
+    giveOddStretch(segs, players, plusIds, free, gameIdx, s);
+    // Real-game minutes as finally planned (the break and repair steps can move stretches around).
+    players.forEach(p => got[p.id] = 0);
+    gameIdx.forEach(i => segs[i].lineup.forEach(id => { if (id in got) got[id] += segs[i].len; }));
 
     // 5th quarter: developing players play all of it (shared only if there are more than 5).
     // Open spots go to flex players next (they're still developing, lowest-ranked first), and only then
@@ -801,7 +1090,18 @@ const Engine = (() => {
 </script>
 
 <script>
-const KEY = 'titans-rotation-v1';
+// Shared live board (Firebase). Paste the web app config from the Firebase console here (see ONLINE-SETUP.md).
+// These values aren't secret: firestore.rules is what protects the boards.
+const FIREBASE_CONFIG = {apiKey:'AIzaSyAq6y_9-_Pc9oFJ5WjvJW_y1UAjLpvv-Ok', authDomain:'titans-rotation.firebaseapp.com', projectId:'titans-rotation',
+  storageBucket:'titans-rotation.firebasestorage.app', messagingSenderId:'621248433069', appId:'1:621248433069:web:fe6261a24b0dd10390af24'};
+const FB_VERSION = '10.14.1';
+// Testing only: ?fakesync on localhost swaps Firebase for a stand-in shared between tabs of this browser.
+const FAKE_SYNC = /[?&]fakesync\b/.test(location.search) && ['localhost', '127.0.0.1'].includes(location.hostname);
+// The assistant coach's link (#board=…) opens only the live sub board, stored under its own key so it never touches
+// a head coach's data on the same phone.
+const BOARD_ID = (location.hash.match(/^#board=([A-Za-z0-9]{12,40})$/) || [])[1] || null;
+const IS_AC = !!BOARD_ID;
+const KEY = IS_AC ? 'titans-live-v1' : 'titans-rotation-v1';
 const DEFAULT_SETTINGS = {periods:4, qLen:6, subsPerQ:2, fifth:true, fifthLen:7, fifthSubs:1, coreMode:'balanced', startStrong:true, finishStrong:true, suggest:true, closeWithin:6, bigLead:15};
 const uid = () => 'p' + Math.random().toString(36).slice(2, 9);
 const TEAM_ROSTER = [
@@ -826,7 +1126,22 @@ function fresh(){
 function load(){ try { const t = localStorage.getItem(KEY); return t ? JSON.parse(t) : null; } catch (e) { return null; } }
 function save(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 
+// A published board as a state of its own: just the players in this game (no notes), the plan's settings, and the
+// game as it stood when the head coach published it. The assistant view runs on this; so does replaying the board.
+function liveState(base){
+  const st = {role:'ac', bid:BOARD_ID, team:'Titans', roster:[], settings:{...DEFAULT_SETTINGS}, here:{}, history:[], season:{}, plan:null, tab:'rotation'};
+  if (!base || !base.plan || !Array.isArray(base.plan.segs)) return st;
+  const p = base.plan;
+  return {...st, team:base.team || 'Titans', season:base.season || {},
+    roster:base.roster.map(([id, name, num, tier, plus]) => ({id, name, num, tier, ...(plus ? {plus:true} : {})})),
+    settings:{...DEFAULT_SETTINGS, ...p.s},
+    plan:{s:p.s, segs:p.segs, present:p.present, out:p.out || [], cur:p.cur ?? null, live:!!p.live, opp:base.opp || '', key:null, savedId:null,
+      score:p.score || {us:'', them:''}, scoreTouched:!!p.scoreTouched}};
+}
+
 let S = load();
+if (IS_AC && !(S && S.role === 'ac' && S.bid === BOARD_ID)) S = liveState(null);
+if (!IS_AC){
 if (!S || !Array.isArray(S.roster) || !S.roster.length) S = fresh();
 // Phones that opened the earlier version still hold the "Player 1–11" placeholders: swap in the team.
 if (S.sample){ S.roster = sampleRoster(); S.sample = false; S.here = {}; S.plan = null; }
@@ -835,6 +1150,12 @@ if (!S.flexV){ const st = S.roster.find(p => p.id === 'pstella'); if (st && st.t
 // v2: 2-minute subs in the 5th quarter so Stella can play part of it.
 // Ava moved up from developing to flex (Stella stays ranked ahead of her).
 if (!S.avaFlexV){ const av = S.roster.find(p => p.id === 'pava'); if (av && av.tier === 'dev') av.tier = 'flex'; S.avaFlexV = 1; }
+// Ava stays on the team (December 2026). A phone that took her off gets her back, right after Stella.
+if (S.avaGoneV && !S.roster.some(p => p.id === 'pava')){
+  const at = S.roster.findIndex(p => p.id === 'pstella');
+  S.roster.splice(at < 0 ? S.roster.length : at + 1, 0, {id:'pava', name:'Ava', num:'', tier:'flex', note:'Can dribble; far ahead of the developing group'});
+}
+delete S.avaGoneV;
 if (!S.v2){ S.v2 = 1; }
 // v3: Stella is near core (no 5th quarter); developing players play the whole 5th quarter, so no 5th-quarter subs by default.
 if (!S.v3){ const st = S.roster.find(p => p.id === 'pstella'); if (st && st.tier === 'flex') st.tier = 'near';
@@ -848,8 +1169,11 @@ if (!S.v5){
     else { if (![5, 6, 7].includes(o.qLen)) o.qLen = 6; if (![1, 2, 3].includes(o.subsPerQ)) o.subsPerQ = 2; } }
   S.v5 = 1;
 }
-// v6: Scarlet gets a little extra time (coach-only flag).
+// v6: Scarlet gets + time (coach-only flag: first in line for the odd stretch).
 if (!S.v6){ const sc = S.roster.find(p => p.id === 'pscarlet'); if (sc) sc.plus = true; S.v6 = 1; }
+// v7: Ava misses practices and many games, so no + time for her.
+if (!S.v7){ const av = S.roster.find(p => p.id === 'pava'); if (av) delete av.plus; S.v7 = 1; }
+}
 S.settings = {...DEFAULT_SETTINGS, ...(S.settings || {})};
 // The old "developing players on the floor" setting is gone: the plan decides (Mixed plays two for about half the game).
 delete S.settings.devOnFloor;
@@ -887,6 +1211,7 @@ function nameHTML(id){
 }
 function mins(m){ const r = Math.round(m * 10) / 10; return Number.isInteger(r) ? String(r) : r.toFixed(1); }
 function seasonAvg(){
+  if (S.role === 'ac') return S.season || {};
   const tot = {}, gp = {};
   S.history.forEach(g => Object.entries(g.mins || {}).forEach(([id, m]) => { tot[id] = (tot[id] || 0) + m.g + (m.f || 0); gp[id] = (gp[id] || 0) + 1; }));
   const avg = {};
@@ -912,7 +1237,10 @@ function buildPlan(){
   const present = S.roster.filter(p => isHere(p.id)).map(p => p.id);
   const players = ranked().filter(p => present.includes(p.id));
   Engine.allocate(segs, players, s, {season:seasonAvg(), promote:promoted(present, s.coreMode)});
-  S.plan = {s, segs, present, out:[], cur:null, opp:S.plan ? S.plan.opp : '', key:planKey(), savedId:null, score:{us:'', them:''}};
+  const prev = S.plan;
+  S.plan = {s, segs, present, out:[], cur:null, opp:prev ? prev.opp : '', key:planKey(), savedId:null, score:{us:'', them:''}};
+  // A shared board stays shared: the new rotation is published to the same link (the click handler does that).
+  if (prev && prev.online){ S.plan.online = true; S.plan.rev = prev.rev || 0; }
 }
 function replan(){
   const P = S.plan;
@@ -1045,7 +1373,7 @@ function suggestion(sit){
   const devs = avail.filter(p => !isGood(p));
   let five;
   if (sit.kind === 'close'){
-    // Your best five, by rank: core first, then near core (Stella), then flex (Ava) if core players are missing.
+    // Your best five, by rank: core first, then near core, then flex if core players are missing.
     // Only if there aren't five core/flex players does a developing player fill in: the one the team does best with.
     const bestDev = devs.slice().sort((a, b) => ((impactOf(b.id) ?? -99) - (impactOf(a.id) ?? -99)) || a.rank - b.rank);
     five = [...good.slice(0, 5).map(p => p.id), ...bestDev.slice(0, Math.max(0, 5 - good.length)).map(p => p.id)];
@@ -1075,6 +1403,8 @@ function suggestion(sit){
   return same || five.length < Math.min(5, avail.length) ? null : five;
 }
 function situationHTML(){
+  // Lineup calls are the head coach's: the assistant view shows the plan, not suggestions to change it.
+  if (IS_AC) return '';
   const sit = situation();
   if (!sit) return '';
   const P = S.plan, nx = P.segs[P.cur + 1];
@@ -1090,17 +1420,23 @@ function situationHTML(){
     <span class="cue">${sit.kind === 'close' ? 'Changes the next stretch only. Anyone who loses minutes gets first call on extra time in later games.' : 'Changes the next stretch only. The rest of the game re-balances.'}</span>
     <button class="btn small" data-act="useSuggestion">Use this five next</button></div>`;
 }
+// Same inputs, same answer: keep the last projection so re-drawing the screen doesn't rebuild the whole rotation.
+const projCache = {key:null, val:null};
 function projection(){
   const s = {...S.settings};
-  const segs = Engine.makeSegments(s);
   const players = ranked().filter(p => isHere(p.id));
-  Engine.allocate(segs, players, s, {season:seasonAvg(), promote:promoted(players.map(p => p.id), s.coreMode)});
+  const season = seasonAvg();
+  const key = JSON.stringify([s, players.map(p => [p.id, p.tier, p.plus]), season]);
+  if (projCache.key === key) return projCache.val;
+  const segs = Engine.makeSegments(s);
+  Engine.allocate(segs, players, s, {season, promote:promoted(players.map(p => p.id), s.coreMode)});
   const m = Engine.minutes(segs);
   const mm = p => m[p.id] || {g:0, f:0};
   const range = arr => arr.length ? [Math.min(...arr), Math.max(...arr)] : null;
   const pack = list => { const g = list.map(mm); return {n:g.length, g:range(g.map(x => x.g)), f:range(g.map(x => x.f)), t:range(g.map(x => x.g + x.f))}; };
   const out = {all:pack(players), zero:players.filter(p => mm(p).g < 0.01).length};
   TIERS.forEach(([t]) => out[t] = pack(players.filter(p => tierOf(p) === t)));
+  projCache.key = key; projCache.val = out;
   return out;
 }
 
@@ -1217,14 +1553,14 @@ function liveCard(){
   const P = S.plan, segs = P.segs, s = P.s;
   if (P.cur == null){
     return `<div class="card" style="display:flex;flex-direction:column;gap:10px">
-      <div><span class="eyebrow">Game time</span><p class="help" style="margin-top:4px">Step through the game one sub at a time and type the score at each sub. In close games it suggests your strongest five; in lopsided games, more minutes for newer players. If a player gets hurt, tap her name.</p></div>
+      <div><span class="eyebrow">Game time</span><p class="help" style="margin-top:4px">${IS_AC ? 'Step through the game one sub at a time and type the score at each sub. If a player gets hurt, tap her name and the rest of the game re-balances.' : 'Step through the game one sub at a time and type the score at each sub. In close games it suggests your strongest five; in lopsided games, more minutes for newer players. If a player gets hurt, tap her name.'}</p></div>
       <button class="btn primary big" data-act="liveStart">Start live mode</button></div>`;
   }
   if (P.cur >= segs.length){
     return `<div class="live"><span class="eyebrow">Final</span><div class="live-clock"><b>Game over</b></div>
-      <p style="margin:0;color:var(--head-muted)">Save the minutes below so the next game balances anyone who sat more today.</p>
-      <div class="live-nav"><button class="btn" data-act="livePrev">Back</button><button class="btn go" data-act="saveGame">${P.savedId ? 'Update season' : 'Save to season'}</button></div>
-      <button class="live-exit" data-act="liveExit">Exit live mode</button></div>`;
+      <p style="margin:0;color:var(--head-muted)">${IS_AC ? 'The head coach\'s phone has the final minutes and saves them to the season.' : 'Save the minutes below so the next game balances anyone who sat more today.'}</p>
+      <div class="live-nav"><button class="btn" data-act="livePrev">Back</button>${IS_AC ? '' : `<button class="btn go" data-act="saveGame">${P.savedId ? 'Update season' : 'Save to season'}</button>`}</div>
+      ${IS_AC ? '' : '<button class="live-exit" data-act="liveExit">Exit live mode</button>'}</div>`;
   }
   const g = segs[P.cur], nx = segs[P.cur + 1];
   const mid = midQuarter(g, nx);
@@ -1240,7 +1576,7 @@ function liveCard(){
       ${nx.kind !== g.kind ? `<div class="io"><div><b class="in">START</b> ${sortIds(nx.lineup).map(id => esc(pname(id))).join(', ')}</div></div>` :
         (ins.length ? `<div class="io"><div><b class="in">IN</b> ${ins.map(id => esc(pname(id))).join(', ')}</div><div><b class="outx">OUT</b> ${outs.map(id => esc(pname(id))).join(', ')}</div></div>` : '<span>Same five stay on.</span>')}
       ${cue}
-      <div class="nextfive"><span class="eyebrow">Next five · tap a name to change</span><div class="chips">${sortIds(nx.lineup).map(id => { const p = byId(id);
+      <div class="nextfive"><span class="eyebrow">${IS_AC ? 'Next five' : 'Next five · tap a name to change'}</span><div class="chips">${sortIds(nx.lineup).map(id => { const p = byId(id);
         return `<button class="chip" data-act="pick" data-seg="${P.cur + 1}" data-id="${id}">${esc(p ? p.name : 'Removed')}</button>`; }).join('')}</div></div></div>`;
     if (mid && ins.length){
       const opts = [0.5, -0.5, -1, -1.5, -2].map(d => pe + d).filter(t => t < g.start - 0.2 && t > nx.end + 0.2);
@@ -1270,8 +1606,35 @@ function liveCard(){
     <div class="live-nav"><button class="btn" data-act="livePrev" ${P.cur === 0 ? 'disabled' : ''}>Back</button><button class="btn go" data-act="liveNext">${goLabel}</button></div>
     ${chips}
     ${P.out.length ? `<div class="outlist"><span>Out:</span>${P.out.map(id => `<button data-act="returnIn" data-id="${id}">${esc(pname(id, false))} · put back</button>`).join('')}</div>` : ''}
-    <button class="live-exit" data-act="liveExit">Exit live mode</button>
+    ${IS_AC ? '' : '<button class="live-exit" data-act="liveExit">Exit live mode</button>'}
   </div>`;
+}
+// Head coach: share this game's live board with the assistant coach.
+function shareCard(){
+  const P = S.plan;
+  if (!syncOn()) return '';
+  if (!P.online) return `<div class="card share-card"><div><b>Assistant coach</b><p class="help">Shares a live sub board for this game. She can step through subs, type the score and mark a player hurt, and both phones stay in step. She can't change the plan, levels or settings, and notes aren't shared. Her link stays the same all season.</p></div>
+    <button class="btn" data-act="shareLive">Share live board</button></div>`;
+  return `<div class="card share-card"><div><b>Assistant coach · board shared</b><p class="help">${esc(syncLine())}. Your changes to this rotation go to her board too.</p></div>
+    <div class="row-actions"><button class="btn small" data-act="shareLive">Send link again</button>${armBtn('stop', 'Stop sharing', 'Stop sharing this game?', 'stopShare', true, 'btn small')}</div></div>`;
+}
+// Assistant coach, in the browser: how to keep the board on her home screen (opens straight to it, works without signal).
+function acHomeTip(){
+  let done = false; try { done = localStorage.getItem('titans-ac-tip') === '1'; } catch (e) {}
+  if (done || isStandalone()) return '';
+  const how = isIOS() ? 'tap Share, then <b>Add to Home Screen</b>' : 'open the browser menu, then <b>Add to Home screen</b>';
+  return `<div class="note ac-tip"><span>Keep this board on your home screen: ${how}. It opens straight to the board, even with no signal.</span><button class="btn small" data-act="acTipDone">Got it</button></div>`;
+}
+// Assistant coach: the live board and nothing else.
+function viewAssist(){
+  const P = S.plan;
+  if (!syncOn()) return `<div class="card empty"><h3>Live board isn't set up</h3><p>Ask the head coach.</p></div>`;
+  if (!P){
+    const msg = SYNC.err === 'permission-denied' || (SYNC.loaded && !SYNC.doc) ? ['This board isn\'t available', 'Ask the head coach to send the link again.']
+      : SYNC.status === 'down' ? ['No signal', 'Open this link once with signal. After that it works in the gym without it.'] : ['Connecting…', 'Getting the head coach\'s board.'];
+    return `<div class="card empty"><h3>${msg[0]}</h3><p>${msg[1]}</p></div>`;
+  }
+  return `<p class="help ac-head">${P.opp ? 'vs ' + esc(P.opp) + ' · ' : ''}${esc(syncLine())}</p>${liveCard()}${acHomeTip()}`;
 }
 
 function gridHTML(){
@@ -1339,6 +1702,7 @@ function viewRotation(){
   ${syncNote}
   ${stale ? `<div class="note"><span><b>Out of date.</b> Players or settings changed after this was built.</span><button class="btn small" data-act="build">Rebuild</button></div>` : ''}
   ${liveCard()}
+  ${shareCard()}
   <section class="block">
     <div class="block-head"><h2>Minutes</h2><p class="sub">Tap any name below to swap or mark hurt</p></div>
     ${gridHTML()}
@@ -1376,7 +1740,7 @@ function coachPanel(){
         <input class="in-txt note-in" id="note-${p.id}" data-pf="note" data-id="${p.id}" value="${esc(p.note || '')}" placeholder="Strengths / role (e.g. best rebounder)" aria-label="Notes for ${esc(p.name)}" autocomplete="off">
         <button class="plus-btn" data-act="plus" data-id="${p.id}" aria-pressed="${!!p.plus}" aria-label="Extra time for ${esc(p.name)}">+ time</button>
       </div>`).join('')}</div>
-      <p class="help"><b>+ time</b> gives a player a slightly bigger share of her group's minutes, usually one more stretch a game. Nobody else sees it.</p>
+      <p class="help"><b>+ time</b> puts a player first in line for the odd stretch when her group's minutes don't split evenly. She's never more than one stretch ahead of anyone in her group, and never takes minutes a teammate needs. Nobody else sees it.</p>
     </div>
     <div class="field"><span class="flabel">Expected minutes by level · ${planName}</span>
       <div class="proj">${TIERS.filter(([t]) => pr[t].n).map(([t, label]) => { const x = pr[t];
@@ -1511,7 +1875,7 @@ function sheetHTML(){
     const isNext = P.cur != null && sh.seg === P.cur + 1, onNow = isNext ? P.segs[P.cur].lineup : [];
     return `<h3>${isNext ? 'Next sub: ' : ''}${esc(pname(sh.id))}</h3>
       <p class="help">${Engine.segLabel(g, P.s)} ${fmt(g.start)}–${fmt(g.end)} · ${P.s.fifth ? mins(mm.g + mm.f) + ' min planned in total (' + mins(mm.g) + ' game + ' + mins(mm.f) + ' 5th Q)' : mins(mm.g) + ' min planned in the game'}</p>
-      ${bench.length ? `<div class="field"><span class="eyebrow">${isNext ? 'Who goes in instead?' : 'Swap in for this stretch'}</span><div class="opts">${bench.map(b => { const bm = m[b.id] || {g:0, f:0}; return `<button class="opt" data-act="swap" data-seg="${sh.seg}" data-out="${sh.id}" data-in="${b.id}"><span>${nameHTML(b.id)}</span><span></span><small class="num">${onNow.includes(b.id) ? 'stays on' : mins(bm.g) + ' min'}</small></button>`; }).join('')}</div>
+      ${IS_AC ? '' : bench.length ? `<div class="field"><span class="eyebrow">${isNext ? 'Who goes in instead?' : 'Swap in for this stretch'}</span><div class="opts">${bench.map(b => { const bm = m[b.id] || {g:0, f:0}; return `<button class="opt" data-act="swap" data-seg="${sh.seg}" data-out="${sh.id}" data-in="${b.id}"><span>${nameHTML(b.id)}</span><span></span><small class="num">${onNow.includes(b.id) ? 'stays on' : mins(bm.g) + ' min'}</small></button>`; }).join('')}</div>
       <p class="help">Swapping locks this stretch. The rest of the game re-balances.</p></div>` : '<p class="help">Nobody is on the bench to swap in.</p>'}
       ${me ? `<button class="opt-danger" data-act="markOut" data-id="${sh.id}">Hurt / out for the rest of the game</button>` : ''}
       <button class="btn" data-act="closeSheet">Cancel</button>`;
@@ -1528,10 +1892,11 @@ function sheetHTML(){
 /* ---------- render ---------- */
 function render(){
   $('#teamName').textContent = S.team || 'Team';
+  document.body.classList.toggle('ac', IS_AC);
   const here = S.roster.filter(p => isHere(p.id)).length;
-  $('#topPill').innerHTML = `<b class="num">${here}</b> of ${S.roster.length} here`;
+  $('#topPill').innerHTML = IS_AC ? 'Live board' : `<b class="num">${here}</b> of ${S.roster.length} here`;
   document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-current', b.dataset.tab === S.tab ? 'page' : 'false'));
-  const v = {today:viewToday, rotation:viewRotation, roster:viewRoster, season:viewSeason}[S.tab] || viewToday;
+  const v = IS_AC ? viewAssist : {today:viewToday, rotation:viewRotation, roster:viewRoster, season:viewSeason}[S.tab] || viewToday;
   $('#app').innerHTML = v();
   const sh = $('#sheet');
   if (UI.sheet){
@@ -1562,6 +1927,253 @@ function planText(){
   lines.push('', s.fifth ? 'Minutes (total = game + 5th Q):' : 'Minutes (game):');
   shown().filter(p => P.present.includes(p.id)).forEach(p => { const mm = m[p.id] || {g:0, f:0}; lines.push(`${pname(p.id)}: ${s.fifth ? mins(mm.g + mm.f) + ' (' + mins(mm.g) + ' + ' + mins(mm.f) + ')' : mins(mm.g)}`); });
   return lines.join('\n');
+}
+
+// The season record for the current game (minutes, score at each sub, sub timing).
+function gameEntry(id){
+  const P = S.plan, m = Engine.minutes(P.segs), out = {};
+  P.present.forEach(pid => { if (byId(pid)) out[pid] = m[pid] || {g:0, f:0}; });
+  const slips = P.live ? P.segs.filter((g, i) => g.kind === 'game' && g.logged && midQuarter(g, P.segs[i + 1]) && changes(g, P.segs[i + 1]).ins.length).map(g => g.slip || 0) : [];
+  const entry = {id, date:new Date().toLocaleDateString('en-CA'), opp:P.opp || '', mins:out, stints:stintMargins(P.segs), slips};
+  const lastSc = P.segs.filter(g => g.kind === 'game' && g.sc).pop();
+  if (lastSc && P.segs.filter(g => g.kind === 'game').pop().sc) entry.final = lastSc.sc;
+  return entry;
+}
+// Text a link with the phone's share sheet, or copy it where there's none.
+function shareLink(hash, title, copiedMsg){
+  const url = location.origin + location.pathname + (FAKE_SYNC ? location.search : '') + hash;
+  if (navigator.share) navigator.share({title, url}).catch(e => { if (e && e.name !== 'AbortError') copyText(url, copiedMsg); });
+  else copyText(url, copiedMsg);
+}
+
+/* ---------- live moves: the same code runs when someone taps and when a phone replays the shared board ---------- */
+const Live = {
+  start(){ const P = S.plan; if (P.cur != null) return; P.cur = 0; P.live = true; P.score = P.score || {us:'', them:''}; },
+  // Move from stretch i to the next. t: clock time the subs actually went in (mid-quarter subs only).
+  next(i, t){
+    const P = S.plan; if (P.cur !== i || i >= P.segs.length) return '';
+    const g = P.segs[i], nx = P.segs[i + 1];
+    let moved = false;
+    if (midQuarter(g, nx)){
+      moved = setBoundary(i, t != null ? +t : plannedEnd(g));
+      g.slip = Math.round((plannedEnd(g) - g.end) * 100) / 100;
+      g.logged = true;
+    }
+    if (g.kind === 'game'){ const sc = readScore(); if (sc) g.sc = sc; }
+    P.scoreTouched = false;
+    P.cur = Math.min(P.segs.length, i + 1);
+    if (!moved || P.cur >= P.segs.length) return '';
+    replan();
+    return Math.abs(g.slip) < 0.01 ? 'Back to the planned time. Rest of the game re-balanced.' : g.slip > 0 ? `Subs went in ${fmt(g.slip)} late. Rest of the game re-balanced.` : `Subs went in ${fmt(-g.slip)} early. Rest of the game re-balanced.`;
+  },
+  prev(i){ const P = S.plan; if (P.cur === i && i > 0) P.cur = i - 1; },
+  score(us, them){ const P = S.plan; P.score = {us:String(us || ''), them:String(them || '')}; P.scoreTouched = true; },
+  hurt(id){
+    const P = S.plan;
+    if (!P.present.includes(id) || P.out.includes(id)) return '';
+    P.out.push(id);
+    const live = P.cur != null && P.cur < P.segs.length;
+    let msg = `${pname(id, false)} is out. Minutes re-balanced.`;
+    // On the floor right now: swap in one replacement and leave the other four alone.
+    if (live && P.segs[P.cur].lineup.includes(id)){
+      const g = P.segs[P.cur], sub = bestReplacement(P.cur, id);
+      g.lineup = g.lineup.map(x => x === id ? sub : x).filter(Boolean);
+      g.locked = true;
+      if (sub) msg = `${pname(sub, false)} in for ${pname(id, false)}. Rest of the game re-balanced.`;
+    }
+    const from = P.cur == null ? 0 : P.cur + 1;
+    P.segs.forEach((g, i) => { if (i >= from && g.locked && g.lineup.includes(id)) g.locked = false; });
+    replan();
+    return msg;
+  },
+  back(id){
+    const P = S.plan; if (!P.out.includes(id)) return '';
+    P.out = P.out.filter(x => x !== id); replan();
+    return `${pname(id, false)} is back in the rotation`;
+  },
+};
+function applyEvent(e){
+  if (!S.plan) return;
+  if (e.t === 'start') Live.start();
+  else if (e.t === 'next') Live.next(e.i, e.tm);
+  else if (e.t === 'prev') Live.prev(e.i);
+  else if (e.t === 'score') Live.score(e.us, e.them);
+  else if (e.t === 'hurt') Live.hurt(e.p);
+  else if (e.t === 'back') Live.back(e.p);
+}
+
+/* ---------- shared live board ---------- */
+// One board per team: boards/{id} holds the game the head coach published ({owner, rev, data}); boards/{id}/events
+// holds what happened since (start, next sub, back, score, hurt, put back). Every phone rebuilds the board the same
+// way, the published game and then each event in order, so both phones land on the same five. The assistant can
+// only add those six kinds of events, and only the head coach's phone can publish (firestore.rules enforces both).
+const SYNC = {bid:null, doc:null, events:[], loaded:false, status:'', uid:null, n:0, seen:new Set(), primed:false, unsub:null, err:null};
+let REPLAYING = false;
+const randomId = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 56]).join('');
+const syncOn = () => !!(FIREBASE_CONFIG || FAKE_SYNC);
+
+async function firebaseBackend(){
+  const at = f => import(`https://www.gstatic.com/firebasejs/${FB_VERSION}/firebase-${f}.js`);
+  const [A, U, F] = await Promise.all([at('app'), at('auth'), at('firestore')]);
+  const app = A.initializeApp(FIREBASE_CONFIG);
+  let db;
+  // Keep a copy on the phone so the board opens and keeps working in a gym with no signal.
+  try { db = F.initializeFirestore(app, {localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})}); }
+  catch (e) { db = F.getFirestore(app); }
+  const auth = U.getAuth(app);
+  if (auth.authStateReady) await auth.authStateReady();
+  else await new Promise(r => { const off = U.onAuthStateChanged(auth, () => { off(); r(); }); });
+  // No sign-in screen: each phone gets its own anonymous account, kept on the phone.
+  if (!auth.currentUser) await U.signInAnonymously(auth);
+  const uid = auth.currentUser.uid;
+  const status = m => m.hasPendingWrites ? 'pending' : m.fromCache ? 'cache' : 'live';
+  return {
+    uid,
+    watch(id, onBoard, onEvents, onErr){
+      let rev = null, offEv = null;
+      const offB = F.onSnapshot(F.doc(db, 'boards', id), {includeMetadataChanges:true}, snap => {
+        const d = snap.exists() ? snap.data() : null;
+        onBoard(d && {rev:d.rev, data:d.data, owner:d.owner}, status(snap.metadata));
+        if (d && d.rev !== rev){
+          rev = d.rev; if (offEv) offEv();
+          offEv = F.onSnapshot(F.query(F.collection(db, 'boards', id, 'events'), F.where('rev', '==', rev)), {includeMetadataChanges:true}, qs => {
+            onEvents(rev, qs.docs.map(x => { const e = x.data({serverTimestamps:'estimate'}); return {...e, id:x.id, at:e.at && e.at.toMillis ? e.at.toMillis() : 0}; }), status(qs.metadata));
+          }, onErr);
+        }
+      }, onErr);
+      return () => { offB(); if (offEv) offEv(); };
+    },
+    publish(id, rev, data){ return F.setDoc(F.doc(db, 'boards', id), {owner:uid, rev, data, at:F.serverTimestamp()}); },
+    addEvent(id, ev){ return F.addDoc(F.collection(db, 'boards', id, 'events'), {...ev, by:uid, at:F.serverTimestamp()}); },
+  };
+}
+// Stand-in for testing on a computer: tabs of one browser share boards through localStorage.
+function fakeBackend(){
+  const uid = sessionStorage.getItem('fakeUid') || 'u' + randomId(8);
+  sessionStorage.setItem('fakeUid', uid);
+  const get = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
+  const subs = new Set(), poke = () => subs.forEach(f => f());
+  window.addEventListener('storage', e => { if (e.key && e.key.startsWith('fake-')) poke(); });
+  return {
+    uid,
+    watch(id, onBoard, onEvents){
+      const f = () => { const b = get('fake-board-' + id, null); onBoard(b, 'live');
+        if (b) onEvents(b.rev, get('fake-events-' + id, []).filter(e => e.rev === b.rev).map(e => ({...e, id:e.docId})), 'live'); };
+      subs.add(f); setTimeout(f); return () => subs.delete(f);
+    },
+    async publish(id, rev, data){
+      const b = get('fake-board-' + id, null);
+      if (b && b.owner !== uid) throw {code:'permission-denied'};
+      localStorage.setItem('fake-board-' + id, JSON.stringify({owner:uid, rev, data})); poke();
+    },
+    async addEvent(id, ev){
+      if (!['start', 'next', 'prev', 'score', 'hurt', 'back'].includes(ev.t)) throw {code:'permission-denied'};
+      const list = get('fake-events-' + id, []);
+      list.push({...ev, docId:randomId(10), by:uid, at:Date.now()});
+      localStorage.setItem('fake-events-' + id, JSON.stringify(list)); poke();
+    },
+  };
+}
+let BE = null;
+function backend(){
+  if (!BE) BE = (FAKE_SYNC ? Promise.resolve(fakeBackend()) : FIREBASE_CONFIG ? firebaseBackend() : Promise.resolve(null))
+    .then(b => { if (b) SYNC.uid = b.uid; return b; })
+    .catch(e => { console.error('Live board', e); BE = null; SYNC.status = 'down'; renderSoon(); return null; });
+  return BE;
+}
+async function startSync(bid){
+  if (!bid || (SYNC.unsub && SYNC.bid === bid)) return;
+  const be = await backend(); if (!be) return;
+  if (SYNC.unsub) SYNC.unsub();
+  Object.assign(SYNC, {bid, doc:null, events:[], loaded:false, primed:false, seen:new Set(), err:null});
+  SYNC.unsub = be.watch(bid, (doc, st) => {
+    const revChanged = !SYNC.doc || !doc || SYNC.doc.rev !== doc.rev;
+    SYNC.doc = doc; SYNC.loaded = true; SYNC.status = st;
+    if (revChanged) SYNC.events = [];
+    applyBoard();
+  }, (rev, events, st) => {
+    if (!SYNC.doc || SYNC.doc.rev !== rev) return;
+    SYNC.events = events; SYNC.status = st;
+    applyBoard();
+  }, e => { console.error('Live board', e); SYNC.err = e && e.code; SYNC.loaded = true; renderSoon(); });
+}
+// The board as the published game plus every event so far, worked out in a throwaway state.
+function replay(base, events){
+  const saved = S; REPLAYING = true;
+  try { S = liveState(base); events.forEach(applyEvent); return S; }
+  catch (e) { console.error('Replay', e); return null; }
+  finally { S = saved; REPLAYING = false; }
+}
+function applyBoard(){
+  const doc = SYNC.doc;
+  if (!doc){ if (IS_AC){ S = liveState(null); S.bid = BOARD_ID; } renderSoon(); return; }
+  // Head coach: only the game she published follows the board (she may have built the next one since).
+  if (!IS_AC && !(S.plan && S.plan.online && S.plan.rev === doc.rev)) { renderSoon(); return; }
+  let base; try { base = JSON.parse(doc.data); } catch (e) { return; }
+  const evs = SYNC.events.slice().sort((a, b) => (a.at - b.at) || (a.by === b.by ? a.n - b.n : a.ct - b.ct) || (a.id < b.id ? -1 : 1));
+  const R = replay(base, evs);
+  if (!R) return;
+  // Tell this phone when the other one marks a player hurt or puts her back.
+  evs.forEach(e => {
+    if (SYNC.seen.has(e.id)) return;
+    SYNC.seen.add(e.id);
+    if (SYNC.primed && e.by !== SYNC.uid && (e.t === 'hurt' || e.t === 'back')){
+      const p = R.roster.find(x => x.id === e.p);
+      toast(`${p ? p.name : 'A player'} ${e.t === 'hurt' ? 'marked out' : 'put back'} on the other phone`);
+    }
+  });
+  SYNC.primed = true;
+  if (IS_AC){ const sheet = UI.sheet; S = R; S.bid = BOARD_ID; UI.sheet = sheet; }
+  else { const P = S.plan, Q = R.plan; ['segs', 'out', 'present', 'cur', 'score', 'live', 'scoreTouched'].forEach(k => P[k] = Q[k]); }
+  renderSoon();
+}
+// What this phone did, sent to the board (nothing while replaying, or when this game isn't shared).
+function emit(ev){
+  if (REPLAYING) return;
+  const bid = IS_AC ? BOARD_ID : S.plan && S.plan.online ? S.boardId : null;
+  const rev = IS_AC ? SYNC.doc && SYNC.doc.rev : S.plan && S.plan.rev;
+  if (!bid || rev == null) return;
+  const e = {...ev, rev, ct:Date.now(), n:++SYNC.n};
+  backend().then(be => be && be.addEvent(bid, e)).catch(err => { console.error('Live board', err); toast('That didn\'t reach the board. Try again.'); });
+}
+// Head coach: publish this game as it stands now. The assistant's board switches to it right away.
+function boardData(){
+  const P = S.plan, season = seasonAvg(), sea = {};
+  P.present.forEach(id => { if (season[id] != null) sea[id] = season[id]; });
+  return {v:1, team:S.team, opp:P.opp || '', season:sea,
+    roster:ranked().filter(p => P.present.includes(p.id)).map(p => [p.id, p.name, p.num || '', p.tier, p.plus ? 1 : 0]),
+    plan:{s:P.s, segs:P.segs, present:P.present, out:P.out, cur:P.cur, score:P.score, live:!!P.live, scoreTouched:!!P.scoreTouched}};
+}
+function publishBoard(){
+  const P = S.plan; if (!P || !syncOn()) return;
+  if (!S.boardId) S.boardId = randomId(20);
+  P.online = true;
+  P.rev = Math.max(P.rev || 0, SYNC.bid === S.boardId && SYNC.doc ? SYNC.doc.rev || 0 : 0) + 1;
+  const bid = S.boardId, rev = P.rev, data = JSON.stringify(boardData());
+  save();
+  startSync(bid);
+  backend().then(be => be && be.publish(bid, rev, data)).catch(e => {
+    // This phone lost its key to the board (a reinstall or cleared data): start a new board with a new link.
+    if (e && e.code === 'permission-denied' && S.boardId === bid){
+      S.boardId = null; P.rev = 0; publishBoard();
+      toast('Made a new live board. Send the assistant coach the new link.');
+      render();
+    } else console.error('Live board', e);
+  });
+}
+// Don't redraw under someone's thumb while they type the score; catch up when they leave the box.
+function renderSoon(){
+  const a = document.activeElement;
+  if (a && a.dataset && a.dataset.score){ UI.renderLater = true; return; }
+  render();
+}
+document.addEventListener('focusout', e => { if (UI.renderLater && e.target.dataset && e.target.dataset.score){ UI.renderLater = false; setTimeout(render, 0); } });
+window.addEventListener('online', () => { const bid = IS_AC ? BOARD_ID : S.plan && S.plan.online ? S.boardId : null; if (bid && !SYNC.unsub) startSync(bid); });
+function syncLine(){
+  if (SYNC.err === 'permission-denied') return 'This board is closed. Ask the head coach for a new link.';
+  if (SYNC.status === 'down') return 'No signal. The board will catch up when there is.';
+  if (!SYNC.loaded) return 'Connecting…';
+  return {live:'Live · both phones up to date', pending:'Saving… sends when there\'s signal', cache:'No signal · showing the last update'}[SYNC.status] || '';
 }
 
 /* ---------- wake lock for live mode ---------- */
@@ -1611,26 +2223,15 @@ const A = {
     replan();
     toast(sit.kind === 'close' ? 'Best five set for the next stretch' : 'Development five set for the next stretch');
   },
-  liveStart(){ S.plan.cur = 0; S.plan.live = true; S.plan.score = S.plan.score || {us:'', them:''}; keepAwake(true); window.scrollTo(0, 0); },
+  liveStart(){ Live.start(); emit({t:'start'}); keepAwake(true); window.scrollTo(0, 0); },
   liveNext(d){
-    const P = S.plan, i = P.cur, g = P.segs[i], nx = P.segs[i + 1];
-    let moved = false;
-    if (midQuarter(g, nx)){
-      const t = d && d.t != null ? +d.t : plannedEnd(g);
-      moved = setBoundary(i, t);
-      g.slip = Math.round((plannedEnd(g) - g.end) * 100) / 100;
-      g.logged = true;
-    }
-    if (g.kind === 'game'){ const sc = readScore(); if (sc) g.sc = sc; }
-    P.scoreTouched = false;
-    P.cur = Math.min(P.segs.length, i + 1);
-    if (moved && P.cur < P.segs.length){
-      replan();
-      toast(Math.abs(g.slip) < 0.01 ? 'Back to the planned time. Rest of the game re-balanced.' : g.slip > 0 ? `Subs went in ${fmt(g.slip)} late. Rest of the game re-balanced.` : `Subs went in ${fmt(-g.slip)} early. Rest of the game re-balanced.`);
-    }
+    const P = S.plan, i = P.cur, tm = d && d.t != null ? +d.t : null;
+    const msg = Live.next(i, tm);
+    emit({t:'next', i, ...(tm != null ? {tm} : {})});
+    if (msg) toast(msg);
     if (P.cur >= P.segs.length) keepAwake(false);
   },
-  livePrev(){ S.plan.cur = Math.max(0, S.plan.cur - 1); },
+  livePrev(){ const i = S.plan.cur; Live.prev(i); emit({t:'prev', i}); },
   liveExit(){ S.plan.cur = null; keepAwake(false); },
   install(){
     if (installEvt){
@@ -1655,20 +2256,9 @@ const A = {
   },
   unlock(d){ S.plan.segs[+d.seg].locked = false; replan(); },
   markOut(d){
-    const P = S.plan;
-    if (!P.out.includes(d.id)) P.out.push(d.id);
-    const live = P.cur != null && P.cur < P.segs.length;
-    let msg = `${pname(d.id, false)} is out. Minutes re-balanced.`;
-    // On the floor right now: swap in one replacement and leave the other four alone.
-    if (live && P.segs[P.cur].lineup.includes(d.id)){
-      const g = P.segs[P.cur], sub = bestReplacement(P.cur, d.id);
-      g.lineup = g.lineup.map(x => x === d.id ? sub : x).filter(Boolean);
-      g.locked = true;
-      if (sub) msg = `${pname(sub, false)} in for ${pname(d.id, false)}. Rest of the game re-balanced.`;
-    }
-    const from = P.cur == null ? 0 : P.cur + 1;
-    P.segs.forEach((g, i) => { if (i >= from && g.locked && g.lineup.includes(d.id)) g.locked = false; });
-    replan(); UI.sheet = null; toast(msg);
+    const msg = Live.hurt(d.id);
+    emit({t:'hurt', p:d.id});
+    UI.sheet = null; if (msg) toast(msg);
   },
   syncHere(){
     const P = S.plan;
@@ -1682,19 +2272,23 @@ const A = {
     if (JSON.stringify(P.s) === JSON.stringify(S.settings)) P.key = planKey();
     toast(missing.length ? `${missing.map(id => pname(id, false)).join(', ')} added. Rest of the game re-balanced.` : 'Rotation updated');
   },
-  returnIn(d){ S.plan.out = S.plan.out.filter(x => x !== d.id); replan(); toast(`${pname(d.id, false)} is back in the rotation`); },
+  returnIn(d){ const msg = Live.back(d.id); emit({t:'back', p:d.id}); if (msg) toast(msg); },
   saveGame(){
-    const P = S.plan, m = Engine.minutes(P.segs), out = {};
-    P.present.forEach(id => { if (byId(id)) out[id] = m[id] || {g:0, f:0}; });
-    const slips = P.live ? P.segs.filter((g, i) => g.kind === 'game' && g.logged && midQuarter(g, P.segs[i + 1]) && changes(g, P.segs[i + 1]).ins.length).map(g => g.slip || 0) : [];
-    const entry = {id:P.savedId || uid(), date:new Date().toLocaleDateString('en-CA'), opp:P.opp || '', mins:out, stints:stintMargins(P.segs), slips};
-    const lastSc = P.segs.filter(g => g.kind === 'game' && g.sc).pop();
-    if (lastSc && P.segs.filter(g => g.kind === 'game').pop().sc) entry.final = lastSc.sc;
+    const P = S.plan, entry = gameEntry(P.savedId || uid());
     const i = S.history.findIndex(g => g.id === entry.id);
     if (i >= 0) { entry.date = S.history[i].date; S.history[i] = entry; } else S.history.push(entry);
     P.savedId = entry.id;
     toast('Saved to season');
   },
+  shareLive(){
+    if (!syncOn()){ toast('The online board isn\'t set up yet.'); return 'noRender'; }
+    if (!S.boardId) S.boardId = randomId(20);
+    // Share first, while the tap still counts (phones only open the share sheet straight from a tap).
+    shareLink('#board=' + S.boardId, `${S.team} live sub board`, 'Live board link copied. Text it to your assistant coach.');
+    if (!S.plan.online) publishBoard();
+  },
+  stopShare(){ S.plan.online = false; },
+  acTipDone(){ try { localStorage.setItem('titans-ac-tip', '1'); } catch (e) {} },
   copyPlan(){ copyText(planText(), 'Sub sheet copied'); return 'noRender'; },
   move(d){
     const i = S.roster.findIndex(p => p.id === d.id), j = i + (+d.dir);
@@ -1720,28 +2314,38 @@ const A = {
   },
 };
 
+// The only things the assistant view can do: run the board, the score, and mark a player hurt (or put her back).
+const AC_ACTS = new Set(['liveStart', 'liveNext', 'livePrev', 'pick', 'closeSheet', 'markOut', 'returnIn', 'acTipDone']);
+// Head coach changes to a shared game that aren't live moves: publish the game again so the assistant's board follows.
+const REPUBLISH = new Set(['swap', 'useSuggestion', 'unlock', 'liveExit', 'syncHere', 'build']);
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]');
   if (!el) { if (UI.armed && !e.target.closest('input,textarea,select')) { UI.armed = null; render(); } return; }
   const fn = A[el.dataset.act];
-  if (!fn) return;
+  if (!fn || (IS_AC && !AC_ACTS.has(el.dataset.act))) return;
   const r = fn(el.dataset, el);
+  if (!IS_AC && REPUBLISH.has(el.dataset.act) && S.plan && S.plan.online) publishBoard();
   if (r !== 'keepArm') UI.armed = null;
   if (r !== 'noRender') render();
 });
 document.addEventListener('input', e => {
   const t = e.target;
+  if (IS_AC && !t.dataset.score) return;
   if (t.dataset.pf && t.dataset.pf !== 'tier'){
     const p = byId(t.dataset.id); if (p){ p[t.dataset.pf] = t.value; S.sample = false; save(); }
   } else if (t.dataset.team !== undefined){ S.team = t.value; $('#teamName').textContent = t.value || 'Team'; save(); }
   else if (t.dataset.planField && S.plan){ S.plan[t.dataset.planField] = t.value; save(); }
-  else if (t.dataset.score && S.plan){ S.plan.score = S.plan.score || {us:'', them:''}; S.plan.score[t.dataset.score] = t.value.replace(/\D/g, ''); S.plan.scoreTouched = true; save(); clearTimeout(UI.scoreT); UI.scoreT = setTimeout(rerenderLive, 250); }
+  else if (t.dataset.score && S.plan){ S.plan.score = S.plan.score || {us:'', them:''}; S.plan.score[t.dataset.score] = t.value.replace(/\D/g, '').slice(0, 3); S.plan.scoreTouched = true; emit({t:'score', us:S.plan.score.us || '', them:S.plan.score.them || ''}); save(); clearTimeout(UI.scoreT); UI.scoreT = setTimeout(rerenderLive, 250); }
 });
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.pf === 'tier'){ const p = byId(t.dataset.id); if (p){ p.tier = t.value; S.sample = false; render(); } }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && UI.sheet){ UI.sheet = null; render(); } });
+
+// Pick the shared board back up: the assistant's link, or a game the head coach has shared.
+if (IS_AC) startSync(BOARD_ID);
+else if (S.plan && S.plan.online && S.boardId) startSync(S.boardId);
 
 render();
 </script>

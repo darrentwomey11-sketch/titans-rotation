@@ -10,6 +10,10 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
+  // Live board traffic (Firebase sign-in and database) always goes straight to the network. Only this site,
+  // fonts and the Firebase code itself are kept for offline use.
+  const host = new URL(req.url).hostname;
+  if (host !== location.hostname && !/(^|\.)gstatic\.com$/.test(host) && host !== 'fonts.googleapis.com') return;
   // Network first for the page so updates show up; fall back to cache offline.
   if (req.mode === 'navigate') {
     e.respondWith(fetch(req).then(r => { const copy = r.clone(); caches.open(CACHE).then(c => c.put('index.html', copy)); return r; })

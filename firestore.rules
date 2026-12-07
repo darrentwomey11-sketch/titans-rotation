@@ -1,0 +1,60 @@
+rules_version = '2';
+
+// Titans Rotation shared live board. Paste this into Firebase console > Firestore Database > Rules and Publish.
+//
+// boards/{board}         the game the head coach published: {owner, rev, data, at}
+// boards/{board}/events  what happened during it: start, next sub, back, score, hurt, put back
+//
+// Every phone signs in anonymously (no sign-in screen). The board id in the link is the key: nobody can list boards.
+// Only the phone that created a board can publish to it. Anyone with the link can add those six kinds of events and
+// nothing else, and no event can be changed or deleted afterwards.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    function validBoard() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['owner', 'rev', 'data', 'at'])
+        && d.owner == request.auth.uid
+        && d.rev is int && d.rev > 0
+        && d.data is string && d.data.size() < 200000
+        && d.at == request.time;
+    }
+
+    function base(e) {
+      return e.by == request.auth.uid && e.at == request.time
+        && e.rev is int && e.ct is int && e.n is int;
+    }
+
+    function validEvent() {
+      let e = request.resource.data;
+      let common = ['t', 'rev', 'by', 'at', 'ct', 'n'];
+      return base(e) && (
+        (e.t == 'start' && e.keys().hasOnly(common))
+        || (e.t == 'prev' && e.keys().hasOnly(common.concat(['i'])) && e.i is int)
+        || (e.t == 'next' && e.keys().hasOnly(common.concat(['i', 'tm'])) && e.i is int
+            && (!('tm' in e) || e.tm is number))
+        || ((e.t == 'hurt' || e.t == 'back') && e.keys().hasOnly(common.concat(['p']))
+            && e.p is string && e.p.size() <= 40)
+        || (e.t == 'score' && e.keys().hasOnly(common.concat(['us', 'them']))
+            && e.us is string && e.us.matches('[0-9]{0,3}')
+            && e.them is string && e.them.matches('[0-9]{0,3}'))
+      );
+    }
+
+    match /boards/{board} {
+      allow get: if signedIn();
+      allow create: if signedIn() && validBoard();
+      allow update: if signedIn() && resource.data.owner == request.auth.uid && validBoard();
+      allow list, delete: if false;
+
+      match /events/{event} {
+        allow read: if signedIn();
+        allow create: if signedIn() && validEvent()
+          && exists(/databases/$(database)/documents/boards/$(board));
+        allow update, delete: if false;
+      }
+    }
+  }
+}
