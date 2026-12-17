@@ -1131,11 +1131,15 @@ const Engine = (() => {
     const one = free.filter(i => dAt[i] === 1);
     const fk = flexers.length && one.length ? Math.min(one.length, Math.round(flexNeed / (freeMin / free.length))) : 0;
     const flexTurn = i => { const j = one.indexOf(i); return j >= 0 && fk > 0 && Math.floor((j + 1) * fk / one.length + 0.5) > Math.floor(j * fk / one.length + 0.5); };
+    // Mid-game re-plan (say after an injury, with only a stretch or two left): a developing player who hasn't played
+    // yet keeps the developing spot. The flex player only takes it when there are still enough developing spots left
+    // after this one for everyone who hasn't played. (Before the game the plan already gets everyone on.)
+    const owedSpot = i => lockedUntil > 0 && dev.filter(p => got[p.id] < 0.01).length >= free.filter(j => j >= i).reduce((a, j) => a + dAt[j], 0);
     free.forEach(i => {
       const g = segs[i];
       let cIds = fixed[i];
       if (!cIds){ cIds = pick(goodSlots, cAt[i], i, false); cIds.forEach(id => got[id] += g.len); }
-      const dIds = flexTurn(i) ? pick(flexers, 1, i, true) : pick(dev, dAt[i], i, true);
+      const dIds = flexTurn(i) && !owedSpot(i) ? pick(flexers, 1, i, true) : pick(dev, dAt[i], i, true);
       dIds.forEach(id => got[id] += g.len);
       g.lineup = [...cIds, ...dIds];
     });
