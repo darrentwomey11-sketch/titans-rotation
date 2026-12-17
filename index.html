@@ -413,7 +413,7 @@ const Engine = (() => {
   // fast), then the halves are paired for the most even totals, higher-ranked players ahead on ties. Spots of other
   // levels and stretches that can't change (already played, best five at the start / finish) stay as they are, so
   // every floor rule holds. Only used when the level is more than a stretch apart, and only kept if it's more even.
-  function evenLevel(segs, group, editable, gameIdx, maxRun){
+  function evenLevel(segs, group, editable, gameIdx, maxRun, maxIn){
     const n = group.length;
     if (n < 2 || !gameIdx.length) return;
     const pos = {};
@@ -474,6 +474,8 @@ const Engine = (() => {
       if (!best || gap(c.cnt) < gap(best.cnt) || (gap(c.cnt) === gap(best.cnt) && rankPen(c.cnt) < rankPen(best.cnt))) best = c;
     }
     if (!best || gap(best.cnt) >= gap(now)) return;
+    // With a limit on subs at one stop, the re-deal is only kept if it doesn't put more players through a stop.
+    const before = segs.map(g => g.lineup), capBefore = stopExcess(segs, gameIdx, maxIn);
     best.parts.forEach((st, hIdx) => {
       const list = halves[hIdx].list;
       for (let j = list.length - 1; j >= 0; j--, st = st.back){
@@ -482,6 +484,21 @@ const Engine = (() => {
         g.lineup = [...keep, ...st.pick.map(x => group[x].id)];
       }
     });
+    if (stopExcess(segs, gameIdx, maxIn) > capBefore) segs.forEach((g, i) => g.lineup = before[i]);
+  }
+
+  // "Most subs at one stop": players coming in beyond the limit, added up over the subs made during a quarter or half.
+  // Quarter breaks and halftime don't count: there's time to change the whole five there.
+  function stopExcess(segs, gameIdx, max){
+    if (!max) return 0;
+    let ex = 0;
+    for (let j = 1; j < gameIdx.length; j++){
+      const a = segs[gameIdx[j - 1]], b = segs[gameIdx[j]];
+      if (a.q !== b.q) continue;
+      const n = b.lineup.filter(id => !a.lineup.includes(id)).length;
+      if (n > max) ex += n - max;
+    }
+    return ex;
   }
 
   function giveOddStretch(segs, players, plusIds, free, gameIdx, s){
@@ -513,6 +530,11 @@ const Engine = (() => {
       const cand = free.filter(i => lv(me) === 3 || !ends.includes(i));
       const near = (i, id) => [gameIdx.indexOf(i) - 1, gameIdx.indexOf(i) + 1].filter(j => gameIdx[j] !== undefined && segs[gameIdx[j]].lineup.includes(id)).length;
       let done = false;
+      // With a limit on subs at one stop, a trade that keeps every stop within it comes first. If there's none, her
+      // + time still wins over the limit.
+      const capBefore = stopExcess(segs, gameIdx, s.maxIn);
+      for (const strict of [true, false]){
+      if (done || (!strict && !s.maxIn)) break;
       for (const {p:mate, m} of mates){
         // Only a trade that leaves her no higher than the teammate was, and the teammate no lower than she was.
         const opts = cand.filter(i => segs[i].lineup.includes(mate.id) && !segs[i].lineup.includes(pid)
@@ -523,10 +545,11 @@ const Engine = (() => {
           const whole = gameIdx.every(j => segs[j].lineup.includes(pid));
           // A core / near-core / flex teammate stays at or above every lower level.
           const under = lv(mate) < 3 && players.some(o => lv(o) > lv(mate) && played(o.id) > played(mate.id) + 0.01);
-          if (!whole && !under && runOk(pid)){ done = true; break; }
+          if (!whole && !under && runOk(pid) && (!strict || stopExcess(segs, gameIdx, s.maxIn) <= capBefore)){ done = true; break; }
           segs[i].lineup = a;
         }
         if (done) break;
+      }
       }
     }
   }
@@ -663,6 +686,7 @@ const Engine = (() => {
     players.forEach((p, k) => { if (lvA[k] === 3) devs.push(k); else if (coreA[k]) cores.push(k); });
     // rank: while repairing, also prefer the higher-ranked player of a level to keep the bigger share (tiny weight).
     const rankA = players.map(p => p.rank);
+    let penBase = 0;
     const penalty = (rank = true) => {
       g.fill(0); run.fill(0);
       let pen = 0, q = null;
@@ -710,13 +734,15 @@ const Engine = (() => {
         pen += 10 * spread(devs);
         if (evenCore) pen += 10 * spread(cores);
       }
+      penBase = pen;
       if (rank && !growth) for (let a = 0; a < nP; a++) for (let b = 0; b < nP; b++){
         if (lvA[a] !== lvA[b] || rankA[a] >= rankA[b]) continue;
         if (g[b] > g[a] + 0.01) pen += 0.5 * (g[b] - g[a]);
       }
       return pen;
     };
-    if (penalty(false) <= 0.001) return;
+    rules: {
+    if (penalty(false) <= 0.001) break rules;
     let best = penalty();
     for (let pass = 0; pass < 60 && best > 0.001; pass++){
       let improved = false;
@@ -763,6 +789,100 @@ const Engine = (() => {
         const sc = penalty();
         if (sc <= cur || rnd() < Math.exp((cur - sc) / T)){ cur = sc; if (sc < best - 0.001){ best = sc; bestL = segs.map(g => g.lineup.slice()); } }
         else segs[i].lineup = a;
+      }
+      (bestL || keep).forEach((l, i) => segs[i].lineup = l);
+    }
+    }
+
+    // Most subs at one stop. Once the rules above hold, stops that bring in too many players are fixed with the same
+    // small changes. The limit ranks below every rule above (they count 100 times over here, so it never puts a flex
+    // player beside a developing player, evens out a level less, or lets a lower level out-play a higher one) and below
+    // a lower-level player's minutes: a minute lost against the plan costs more the lower her level, so only a core
+    // player can give up a stretch for it. It ranks above who in a level plays a little more. Trades come first because
+    // they move stretches around without changing anyone's total.
+    const maxIn = s.maxIn || 0;
+    if (!maxIn) return;
+    const open = new Set(editable);
+    const pairs = [];
+    for (let j = 1; j < gameIdx.length; j++){
+      const a = gameIdx[j - 1], b = gameIdx[j];
+      if (segs[a].q === segs[b].q && (open.has(a) || open.has(b))) pairs.push([a, b]);
+    }
+    const excess = () => {
+      let ex = 0;
+      for (const [a, b] of pairs){
+        const A = segs[a].lineup;
+        let n = 0;
+        for (const id of segs[b].lineup) if (!A.includes(id)) n++;
+        if (n > maxIn) ex += n - maxIn;
+      }
+      return ex;
+    };
+    if (!excess()) return;
+    penalty();
+    const g0 = Float64Array.from(g);
+    const LOSS = [60, 150, 250, 300];
+    const score = () => {
+      const p = penalty();
+      let sc = 100 * penBase + (p - penBase) + 300 * excess();
+      for (let k = 0; k < nP; k++) if (g[k] < g0[k] - 0.01) sc += LOSS[lvA[k]] * (g0[k] - g[k]);
+      return sc;
+    };
+    let best = score();
+    for (let pass = 0; pass < 80 && excess(); pass++){
+      let improved = false;
+      outerT: for (const i of editable) for (const x of segs[i].lineup.slice()) for (const k of editable){
+        if (k === i || segs[k].lineup.includes(x)) continue;
+        for (const y of segs[k].lineup.slice()){
+          if (segs[i].lineup.includes(y)) continue;
+          const a = segs[i].lineup, b = segs[k].lineup;
+          segs[i].lineup = a.map(v => v === x ? y : v); segs[k].lineup = b.map(v => v === y ? x : v);
+          const sc = score();
+          if (sc < best - 0.001){ best = sc; improved = true; break outerT; }
+          segs[i].lineup = a; segs[k].lineup = b;
+        }
+      }
+      if (improved) continue;
+      outerB: for (const i of editable) for (const x of segs[i].lineup.slice()) for (const y of ids){
+        if (segs[i].lineup.includes(y)) continue;
+        const a = segs[i].lineup;
+        segs[i].lineup = a.map(v => v === x ? y : v);
+        const sc = score();
+        if (sc < best - 0.001){ best = sc; improved = true; break outerB; }
+        segs[i].lineup = a;
+      }
+      if (!improved) break;
+    }
+    // Still over at some stop: the same kind of short search as above, trades and bench swaps mixed. Kept only if better.
+    if (excess()){
+      let seed = 54321;
+      const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const keep = segs.map(h => h.lineup.slice());
+      let cur = best, bestL = null;
+      const N = 4000;
+      for (let it = 0; it < N; it++){
+        const T = Math.max(0.5, 600 * (1 - it / N));
+        const i = editable[Math.floor(rnd() * editable.length)], a = segs[i].lineup;
+        const x = a[Math.floor(rnd() * a.length)];
+        if (rnd() < 0.5){
+          const k = editable[Math.floor(rnd() * editable.length)], b = segs[k].lineup;
+          if (k === i || b.includes(x)) continue;
+          const opts = b.filter(v => !a.includes(v));
+          if (!opts.length) continue;
+          const y = opts[Math.floor(rnd() * opts.length)];
+          segs[i].lineup = a.map(v => v === x ? y : v); segs[k].lineup = b.map(v => v === y ? x : v);
+          const sc = score();
+          if (sc <= cur || rnd() < Math.exp((cur - sc) / T)){ cur = sc; if (sc < best - 0.001){ best = sc; bestL = segs.map(h => h.lineup.slice()); } }
+          else { segs[i].lineup = a; segs[k].lineup = b; }
+        } else {
+          const bench = ids.filter(y => !a.includes(y));
+          if (!bench.length) continue;
+          const y = bench[Math.floor(rnd() * bench.length)];
+          segs[i].lineup = a.map(v => v === x ? y : v);
+          const sc = score();
+          if (sc <= cur || rnd() < Math.exp((cur - sc) / T)){ cur = sc; if (sc < best - 0.001){ best = sc; bestL = segs.map(h => h.lineup.slice()); } }
+          else segs[i].lineup = a;
+        }
       }
       (bestL || keep).forEach((l, i) => segs[i].lineup = l);
     }
@@ -1031,8 +1151,8 @@ const Engine = (() => {
     ensureBreak(segs, players, editable, gameIdx, s.coreMode === 'growth');
     repair(segs, players, editable, gameIdx, s);
     if (s.periods === 2 && s.coreMode !== 'growth'){
-      if (s.coreMode === 'even' || s.coreMode === 'mixed') evenLevel(segs, players.filter(p => p.tier === 'core'), editable, gameIdx, s.qLen / 2);
-      evenLevel(segs, players.filter(p => !['core', 'near', 'flex'].includes(p.tier)), editable, gameIdx, s.qLen / 2);
+      if (s.coreMode === 'even' || s.coreMode === 'mixed') evenLevel(segs, players.filter(p => p.tier === 'core'), editable, gameIdx, s.qLen / 2, s.maxIn);
+      evenLevel(segs, players.filter(p => !['core', 'near', 'flex'].includes(p.tier)), editable, gameIdx, s.qLen / 2, s.maxIn);
     }
     giveOddStretch(segs, players, plusIds, free, gameIdx, s);
     // Real-game minutes as finally planned (the break and repair steps can move stretches around).
@@ -1102,7 +1222,7 @@ const FAKE_SYNC = /[?&]fakesync\b/.test(location.search) && ['localhost', '127.0
 const BOARD_ID = (location.hash.match(/^#board=([A-Za-z0-9]{12,40})$/) || [])[1] || null;
 const IS_AC = !!BOARD_ID;
 const KEY = IS_AC ? 'titans-live-v1' : 'titans-rotation-v1';
-const DEFAULT_SETTINGS = {periods:4, qLen:6, subsPerQ:2, fifth:true, fifthLen:7, fifthSubs:1, coreMode:'balanced', startStrong:true, finishStrong:true, suggest:true, closeWithin:6, bigLead:15};
+const DEFAULT_SETTINGS = {periods:4, qLen:6, subsPerQ:2, fifth:true, fifthLen:7, fifthSubs:1, coreMode:'balanced', startStrong:true, finishStrong:true, suggest:true, closeWithin:6, bigLead:15, maxIn:0};
 const uid = () => 'p' + Math.random().toString(36).slice(2, 9);
 const TEAM_ROSTER = [
   ['Ellie',   'core', 'Strong ball handler, drives to the hoop'],
@@ -1495,6 +1615,7 @@ function viewToday(){
       ${field('Game is played in', 'periods', [[4, '4 quarters'], [2, '2 halves']])}
       ${field(periodWord(s) + ' length', 'qLen', lenOptions(s).map(v => [v, v + ' min']))}
       ${field('Shift length', 'subsPerQ', subOptions(s).map(n => [n, fmt(s.qLen / n)]), `Subs at dead balls near ${Array.from({length:s.subsPerQ}, (_, i) => fmt(s.qLen - i * per)).join(', ')} each ${pw}.${s.periods === 2 ? ' Same shifts as in quarters, and nobody plays more than ' + fmt(s.qLen / 2) + ' in a row.' : ''}`)}
+      ${field('Most subs at one stop', 'maxIn', [[0, 'No limit'], [3, '3 at a time']], s.maxIn ? `At most 3 in at a sub during a ${pw}; ${s.periods === 2 ? 'at halftime' : 'between quarters'} anyone can change. Minutes stay the same in almost every game: the plan changes who goes in when, not how much.${s.periods === 2 && s.subsPerQ === 2 ? ' With ' + fmt(per) + ' shifts in halves nobody can stay on through a sub, so bigger swaps still happen. Pick ' + fmt(s.qLen / 4) + ' shifts to keep it to 3.' : ''}` : `Big swaps (4 or 5 in at once) can happen at subs during a ${pw}. Pick 3 to keep the bench calmer.`)}
       ${field('5th quarter before the game', 'fifth', [[true, 'Yes'], [false, 'No']])}
       ${s.fifth ? field('5th quarter length', 'fifthLen', [[6, '6 min'], [7, '7 min'], [8, '8 min']]) : ''}
       ${s.fifth ? field('5th quarter shifts', 'fifthSubs', [[1, 'Whole quarter'], [2, fmt(s.fifthLen / 2)]]) : ''}

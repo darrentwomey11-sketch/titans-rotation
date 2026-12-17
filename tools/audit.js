@@ -1,7 +1,7 @@
 // Rotation audit: runs the real Engine (pulled out of index.html by tools/audit.sh) over every game format, plan,
 // start/finish choice and attendance (up to MAX_OUT players missing), plus a player getting hurt at every stretch,
 // and reports minute falloffs and broken floor rules. Prints "PASS" when nothing is found.
-/* global Engine, MAX_OUT, VERBOSE */
+/* global Engine, MAX_OUT, VERBOSE, MAX_IN */
 (function(){
   const ROSTER = [['Ellie','core'],['Greta','core'],['Gwen','core'],['Morgan','core'],['Audrey','core'],['Stella','near'],['Ava','flex'],['Maleia','dev'],['Jordan','dev'],['Scarlet','dev'],['Olivia','dev']];
   const ALL = ROSTER.map(([id, tier], rank) => ({id, tier, rank, plus:id === 'Scarlet'}));
@@ -52,6 +52,13 @@
       if (coreHere >= 5 && lu.some(p => p.tier === 'flex') && lu.some(p => p.tier === 'dev')) add('BEND flex beside developing', key, `stretch ${k}: ${ids.join(' ')}`);
     });
 
+    // Most subs at one stop (MAX_IN): stops during a quarter / half that bring in more players than that.
+    if (s.maxIn) game.forEach((x, k) => {
+      if (!k || segs.indexOf(x) < from || game[k - 1].q !== x.q) return;
+      const n = x.lineup.filter(id => !game[k - 1].lineup.includes(id)).length;
+      if (n > s.maxIn) add(`OVER ${s.maxIn} subs at a stop`, key, `stop before stretch ${k}: ${n} in`);
+    });
+
     const judged = players;
     judged.forEach(p => { if (g(p.id) < 0.01) add('FALLOFF no real-game minutes', key, `${p.id} (${p.tier})`); });
     if (players.length > 5) judged.forEach(p => { if (game.every(x => x.lineup.includes(p.id))) add('FALLOFF plays the whole game', key, p.id); });
@@ -90,7 +97,7 @@
     const players = ALL.filter(p => !outIds.includes(p.id));
     if (players.length < 5) continue;
     for (const f of FORMATS) for (const mode of PLANS) for (const sf of [true, false]){
-      const s = {...f, fifth:true, fifthLen:7, fifthSubs:1, coreMode:mode, startStrong:sf, finishStrong:sf};
+      const s = {...f, fifth:true, fifthLen:7, fifthSubs:1, coreMode:mode, startStrong:sf, finishStrong:sf, maxIn:MAX_IN};
       const segs = Engine.makeSegments(s);
       Engine.allocate(segs, players, s, {promote:promoted(players, mode)});
       check(segs, players, s, outIds);
@@ -100,7 +107,7 @@
   // Hurt mid-game (for information): full squad, any one player out from the next stretch on (start / finish strong
   // on). Stretches already played can't change, so late injuries in short games can leave unavoidable gaps.
   for (const f of FORMATS) for (const mode of PLANS){
-    const s = {...f, fifth:true, fifthLen:7, fifthSubs:1, coreMode:mode, startStrong:true, finishStrong:true};
+    const s = {...f, fifth:true, fifthLen:7, fifthSubs:1, coreMode:mode, startStrong:true, finishStrong:true, maxIn:MAX_IN};
     const base = Engine.makeSegments(s);
     Engine.allocate(base, ALL, s, {promote:[]});
     base.forEach((seg, cur) => {
